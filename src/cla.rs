@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tracing::{debug, info};
 
 use hardy_async::TaskPool;
@@ -26,6 +26,9 @@ struct ClaInner {
     sink: Arc<dyn Sink>,
     tasks: Arc<TaskPool>,
     cmd_tx: mpsc::Sender<DriverCommand>,
+    abort_notify: Arc<tokio::sync::Notify>,
+    abort_flag: Arc<std::sync::atomic::AtomicBool>,
+    telemetry_rx: watch::Receiver<crate::driver::HqfbpDriverSnapshot>,
     local_addr: SocketAddr,
     max_bundle_size: Option<NonZeroU64>,
     _driver_handle: tokio::task::JoinHandle<()>,
@@ -86,10 +89,12 @@ impl HqfbpCla {
         encodings: Vec<ContentEncoding>,
     ) -> Result<()> {
         *self.default_encodings.write().await = encodings.clone();
-        let inner_guard = self.inner.read().await;
-        if let Some(inner) = inner_guard.as_ref() {
-            inner
-                .cmd_tx
+        let cmd_tx = {
+            let inner_guard = self.inner.read().await;
+            inner_guard.as_ref().map(|inner| inner.cmd_tx.clone())
+        };
+        if let Some(cmd_tx) = cmd_tx {
+            cmd_tx
                 .send(DriverCommand::SetDefaultEncodings { encodings })
                 .await
                 .map_err(|_| Error::DriverClosed)?;
@@ -108,10 +113,12 @@ impl HqfbpCla {
             .write()
             .await
             .insert(call.clone(), encodings.clone());
-        let inner_guard = self.inner.read().await;
-        if let Some(inner) = inner_guard.as_ref() {
-            inner
-                .cmd_tx
+        let cmd_tx = {
+            let inner_guard = self.inner.read().await;
+            inner_guard.as_ref().map(|inner| inner.cmd_tx.clone())
+        };
+        if let Some(cmd_tx) = cmd_tx {
+            cmd_tx
                 .send(DriverCommand::SetPeerEncodings {
                     callsign: call,
                     encodings,
@@ -143,16 +150,17 @@ impl HqfbpCla {
             }
         }
 
-        let inner_guard = self.inner.read().await;
-        if let Some(inner) = inner_guard.as_ref() {
+        let inner_refs = {
+            let inner_guard = self.inner.read().await;
+            inner_guard
+                .as_ref()
+                .map(|inner| (inner.sink.clone(), inner.cmd_tx.clone()))
+        };
+        if let Some((sink, cmd_tx)) = inner_refs {
             if let Some(ref nid) = node_id {
-                let _ = inner
-                    .sink
-                    .add_peer(cla_addr, std::slice::from_ref(nid))
-                    .await;
+                let _ = sink.add_peer(cla_addr, std::slice::from_ref(nid)).await;
             }
-            inner
-                .cmd_tx
+            cmd_tx
                 .send(DriverCommand::RegisterPeer {
                     callsign: callsign.to_string(),
                     addr,
@@ -175,11 +183,15 @@ impl HqfbpCla {
         }
         self.peer_encodings.write().await.remove(callsign);
 
-        let inner_guard = self.inner.read().await;
-        if let Some(inner) = inner_guard.as_ref() {
-            let _ = inner.sink.remove_peer(&cla_addr).await;
-            inner
-                .cmd_tx
+        let inner_refs = {
+            let inner_guard = self.inner.read().await;
+            inner_guard
+                .as_ref()
+                .map(|inner| (inner.sink.clone(), inner.cmd_tx.clone()))
+        };
+        if let Some((sink, cmd_tx)) = inner_refs {
+            let _ = sink.remove_peer(&cla_addr).await;
+            cmd_tx
                 .send(DriverCommand::UnregisterPeer {
                     callsign: callsign.to_string(),
                 })
@@ -190,10 +202,73 @@ impl HqfbpCla {
         Ok(())
     }
 
+    /// Returns the latest telemetry snapshot from the HQFBP driver.
+    pub async fn telemetry_snapshot(&self) -> crate::driver::HqfbpDriverSnapshot {
+        let inner_guard = self.inner.read().await;
+        if let Some(ref inner) = *inner_guard {
+            inner.telemetry_rx.borrow().clone()
+        } else {
+            crate::driver::HqfbpDriverSnapshot::default()
+        }
+    }
+
+    /// Sends a KISS `SetHardware (0x06)` or timing command to the HQFBP KISS driver.
+    pub async fn apply_kiss_hardware(
+        &self,
+        req: dtnpm_core::kiss_hw::KissHardwareRequest,
+    ) -> std::result::Result<(), String> {
+        let cmd_tx = {
+            let inner_guard = self.inner.read().await;
+            let inner = inner_guard
+                .as_ref()
+                .ok_or_else(|| "HQFBP CLA not registered".to_string())?;
+            inner.cmd_tx.clone()
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(DriverCommand::ApplyKissHardware { req, reply_tx })
+            .await
+            .map_err(|_| "HQFBP driver closed".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "HQFBP driver dropped reply".to_string())?
+    }
+
+    /// Aborts any active FEC burst transmission.
+    pub async fn abort_burst(&self) -> std::result::Result<(), String> {
+        let (cmd_tx, abort_notify, abort_flag) = {
+            let inner_guard = self.inner.read().await;
+            let inner = inner_guard
+                .as_ref()
+                .ok_or_else(|| "HQFBP CLA not registered".to_string())?;
+            (
+                inner.cmd_tx.clone(),
+                inner.abort_notify.clone(),
+                inner.abort_flag.clone(),
+            )
+        };
+        abort_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        abort_notify.notify_waiters();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(DriverCommand::AbortBurst { reply_tx })
+            .await
+            .map_err(|_| "HQFBP driver closed".to_string())?;
+        let _ = reply_rx.await;
+        Ok(())
+    }
+
     /// Unregisters this CLA from the BPA and shuts down the background driver.
     pub async fn unregister(&self) {
-        let mut inner_guard = self.inner.write().await;
-        if let Some(inner) = inner_guard.take() {
+        let inner = {
+            let mut inner_guard = self.inner.write().await;
+            inner_guard.take()
+        };
+        if let Some(inner) = inner {
+            inner
+                .abort_flag
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            inner.abort_notify.notify_waiters();
             inner.sink.unregister().await;
             let _ = inner.cmd_tx.send(DriverCommand::Shutdown).await;
             let _ = inner._driver_handle.await;
@@ -216,12 +291,19 @@ impl Cla for HqfbpCla {
         let (addr_tx, addr_rx) = oneshot::channel();
 
         let tasks = Arc::new(TaskPool::new());
+        let abort_notify = Arc::new(tokio::sync::Notify::new());
+        let abort_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (telemetry_tx, telemetry_rx) =
+            watch::channel(crate::driver::HqfbpDriverSnapshot::default());
         let driver_handle = Driver::spawn(
             self.config.clone(),
             sink.clone(),
             cmd_rx,
+            abort_notify.clone(),
+            abort_flag.clone(),
             addr_tx,
             tasks.clone(),
+            telemetry_tx,
         );
 
         let local_addr = match addr_rx.await {
@@ -256,6 +338,9 @@ impl Cla for HqfbpCla {
             sink,
             tasks,
             cmd_tx,
+            abort_notify,
+            abort_flag,
+            telemetry_rx,
             local_addr,
             max_bundle_size,
             _driver_handle: driver_handle,
@@ -264,8 +349,15 @@ impl Cla for HqfbpCla {
 
     async fn on_unregister(&self) {
         info!("Unregistering HQFBP CLA from BPA");
-        let mut inner_guard = self.inner.write().await;
-        if let Some(inner) = inner_guard.take() {
+        let inner = {
+            let mut inner_guard = self.inner.write().await;
+            inner_guard.take()
+        };
+        if let Some(inner) = inner {
+            inner
+                .abort_flag
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            inner.abort_notify.notify_waiters();
             let _ = inner.cmd_tx.send(DriverCommand::Shutdown).await;
             let _ = inner._driver_handle.await;
             inner.tasks.shutdown().await;

@@ -123,6 +123,9 @@ pub enum TransportMode {
         /// Maximum burst capacity in bytes for the leaky bucket. Defaults to 2048 bytes if rate limiting is enabled.
         #[cfg_attr(feature = "serde", serde(default = "default_burst_capacity"))]
         burst_capacity_bytes: usize,
+        /// KISS `SetHardware (0x06)` dialect profile (default: `auto`).
+        #[cfg_attr(feature = "serde", serde(default))]
+        hardware_profile: dtnpm_core::kiss_hw::KissHardwareProfile,
     },
     /// KISS over asynchronous serial/TTY port (e.g. `/dev/ttyUSB0`).
     #[cfg_attr(
@@ -156,6 +159,9 @@ pub enum TransportMode {
         /// Maximum burst capacity in bytes for the leaky bucket. Defaults to 2048 bytes if rate limiting is enabled.
         #[cfg_attr(feature = "serde", serde(default = "default_burst_capacity"))]
         burst_capacity_bytes: usize,
+        /// KISS `SetHardware (0x06)` dialect profile (default: `auto`).
+        #[cfg_attr(feature = "serde", serde(default))]
+        hardware_profile: dtnpm_core::kiss_hw::KissHardwareProfile,
     },
     /// Direct UDP datagram transport (e.g. for GNURadio flowgraphs or raw packet broadcast).
     #[cfg_attr(feature = "serde", serde(rename = "udp", rename_all = "kebab-case"))]
@@ -516,6 +522,7 @@ mod tests {
             reconnect_max: Duration::from_secs(30),
             rate_limit_bytes_per_sec: None,
             burst_capacity_bytes: 2048,
+            hardware_profile: dtnpm_core::kiss_hw::KissHardwareProfile::Auto,
         }
         .with_rate_limit(1200, 4096);
 

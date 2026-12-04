@@ -265,6 +265,7 @@ async fn test_hqfbp_cla_kiss_tcp_leaky_bucket_pacing() {
             reconnect_max: Duration::from_millis(500),
             rate_limit_bytes_per_sec: Some(2000),
             burst_capacity_bytes: 500,
+            hardware_profile: Default::default(),
         },
         hailing_encodings: vec![ContentEncoding::H, ContentEncoding::Crc32],
         default_bundle_encodings: vec![
@@ -367,6 +368,7 @@ async fn test_kiss_tcp_retries_initial_connect_until_server_starts() {
             reconnect_max: Duration::from_millis(150),
             rate_limit_bytes_per_sec: None,
             burst_capacity_bytes: 2048,
+            hardware_profile: Default::default(),
         },
         hailing_encodings: vec![ContentEncoding::H, ContentEncoding::Crc32],
         default_bundle_encodings: vec![ContentEncoding::H, ContentEncoding::Crc32],
