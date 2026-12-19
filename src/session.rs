@@ -8,10 +8,12 @@ use std::vec::Vec;
 use bytes::Bytes;
 use tracing::{debug, warn};
 
-use hqfbp_rs::ContentEncoding;
 use hqfbp_rs::deframer::{Deframer, Event};
+use hqfbp_rs::{ContentEncoding, Header};
 
 use crate::error::{Error, Result};
+
+const MAX_ANNOUNCED_ENCODINGS: usize = 128;
 
 /// Represents a successfully reassembled bundle extracted from the HQFBP deframer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,25 @@ struct SenderState {
     chunk_bytes: HashMap<(u32, u32), usize>,
 }
 
+#[derive(Debug)]
+struct AttributedPdu {
+    sender: Option<String>,
+    msg_id: u32,
+    chunk_id: Option<u32>,
+    len: usize,
+    created_sender: bool,
+}
+
+#[derive(Debug)]
+enum PeekOutcome {
+    Announcement,
+    Data {
+        sender: Option<String>,
+        msg_id: Option<u32>,
+        chunk_id: Option<u32>,
+    },
+}
+
 fn hash_payload(data: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &b in data {
@@ -43,13 +64,131 @@ fn hash_payload(data: &[u8]) -> u64 {
     hash
 }
 
+fn pre_h_encodings(encs: &[ContentEncoding]) -> &[ContentEncoding] {
+    if let Some(pos) = encs.iter().position(|e| matches!(e, ContentEncoding::H)) {
+        encs.get(..pos).unwrap_or(&[])
+    } else {
+        encs
+    }
+}
+
+fn post_h_encodings(encs: &[ContentEncoding]) -> &[ContentEncoding] {
+    if let Some(pos) = encs.iter().position(|e| matches!(e, ContentEncoding::H)) {
+        encs.get(pos + 1..).unwrap_or(&[])
+    } else {
+        &[]
+    }
+}
+
+fn is_incomplete_post_h_fragment(
+    header: &Header,
+    payload_len: usize,
+    post_encs: &[ContentEncoding],
+) -> bool {
+    let has_post_chunk = post_encs
+        .iter()
+        .any(|e| matches!(e, ContentEncoding::Chunk(_)));
+    if has_post_chunk && let Some(expected) = header.payload_size {
+        return (payload_len as u64) < expected;
+    }
+    false
+}
+
+fn decode_single_pdu_layers(raw: &Bytes, encs: &[ContentEncoding]) -> Option<Bytes> {
+    let mut data = raw.clone();
+    for enc in encs.iter().rev() {
+        match enc {
+            ContentEncoding::H
+            | ContentEncoding::Identity
+            | ContentEncoding::Repeat(_)
+            | ContentEncoding::OtherString(_)
+            | ContentEncoding::OtherInteger(_) => {}
+            ContentEncoding::Scrambler(poly) => {
+                data = Bytes::from(hqfbp_rs::codec::scr_xor(&data, *poly));
+            }
+            ContentEncoding::Crc32 => {
+                let split_at = data.len().checked_sub(4)?;
+                let payload = data.slice(..split_at);
+                let expected = data.get(split_at..)?;
+                if hqfbp_rs::codec::crc32_std(&payload) != expected {
+                    return None;
+                }
+                data = payload;
+            }
+            ContentEncoding::Crc16 => {
+                let split_at = data.len().checked_sub(2)?;
+                let payload = data.slice(..split_at);
+                let expected = data.get(split_at..)?;
+                if hqfbp_rs::codec::crc16_ccitt(&payload) != expected {
+                    return None;
+                }
+                data = payload;
+            }
+            ContentEncoding::ReedSolomon(n, k) => {
+                let (decoded, _) = hqfbp_rs::codec::rs_decode(&data, *n, *k).ok()?;
+                data = Bytes::from(decoded);
+            }
+            ContentEncoding::Conv(k_val, rate) => {
+                let (decoded, _) = hqfbp_rs::codec::conv_decode(&data, *k_val, rate).ok()?;
+                data = Bytes::from(decoded);
+            }
+            ContentEncoding::Gzip => {
+                let decoded = hqfbp_rs::codec::gzip_decompress(&data).ok()?;
+                data = Bytes::from(decoded);
+            }
+            ContentEncoding::Deflate => {
+                let decoded = hqfbp_rs::codec::deflate_decompress(&data).ok()?;
+                data = Bytes::from(decoded);
+            }
+            ContentEncoding::Brotli => {
+                let decoded = hqfbp_rs::codec::brotli_decompress(&data).ok()?;
+                data = Bytes::from(decoded);
+            }
+            ContentEncoding::Lzma => {
+                let decoded = hqfbp_rs::codec::lzma_decompress(&data).ok()?;
+                data = Bytes::from(decoded);
+            }
+            ContentEncoding::Chunk(_)
+            | ContentEncoding::RaptorQ(_, _, _)
+            | ContentEncoding::RaptorQDynamic(_, _)
+            | ContentEncoding::LT(_, _, _)
+            | ContentEncoding::LTDynamic(_, _) => {
+                return None;
+            }
+        }
+    }
+    Some(data)
+}
+
+fn decode_post_h_for_peek(raw: &Bytes, post_encs: &[ContentEncoding]) -> Option<(Header, Bytes)> {
+    if post_encs.is_empty() {
+        return None;
+    }
+    let data = decode_single_pdu_layers(raw, post_encs)?;
+    hqfbp_rs::unpack(data).ok()
+}
+
+fn header_peek_outcome(h: Header) -> PeekOutcome {
+    let sender = h.src_callsign;
+    let msg_id = h.original_message_id.or(h.message_id);
+    let chunk_id = msg_id.map(|_| h.chunk_id.unwrap_or(0));
+    PeekOutcome::Data {
+        sender,
+        msg_id,
+        chunk_id,
+    }
+}
+
 /// Bounded multi-transmitter deframing engine ensuring memory safety and LRU session eviction.
 pub struct RxSessionManager {
     deframer: Deframer,
+    peer_encodings: HashMap<String, Vec<ContentEncoding>>,
+    announced_encodings: VecDeque<(Vec<ContentEncoding>, Instant)>,
     senders: HashMap<Option<String>, SenderState>,
     lru_senders: VecDeque<Option<String>>,
     completed_sessions: HashMap<(Option<String>, u32), Instant>,
     completed_payloads: HashMap<(Option<String>, u64), Instant>,
+    rejected_sessions: HashMap<(Option<String>, u32), Instant>,
     completed_messages: VecDeque<CompletedMessage>,
     total_buffered_bytes: usize,
     max_concurrent_senders: usize,
@@ -67,10 +206,13 @@ impl RxSessionManager {
     ) -> Self {
         Self {
             deframer: Deframer::new(),
+            peer_encodings: HashMap::new(),
+            announced_encodings: VecDeque::new(),
             senders: HashMap::new(),
             lru_senders: VecDeque::new(),
             completed_sessions: HashMap::new(),
             completed_payloads: HashMap::new(),
+            rejected_sessions: HashMap::new(),
             completed_messages: VecDeque::new(),
             total_buffered_bytes: 0,
             max_concurrent_senders,
@@ -85,11 +227,15 @@ impl RxSessionManager {
         callsign: impl Into<String>,
         encodings: Vec<ContentEncoding>,
     ) {
+        let callsign = callsign.into();
+        self.peer_encodings
+            .insert(callsign.clone(), encodings.clone());
         self.deframer.register_peer_encodings(callsign, encodings);
     }
 
     /// Unregisters peer-specific content encodings for a remote callsign.
     pub fn unregister_peer_encodings(&mut self, callsign: &str) {
+        self.peer_encodings.remove(callsign);
         self.deframer.unregister_peer_encodings(callsign);
     }
 
@@ -146,11 +292,319 @@ impl RxSessionManager {
         self.sweep_expired(self.session_ttl)
     }
 
+    fn record_announcement_payload(&mut self, header: &Header, mut verified_payload: Bytes) {
+        if let Some(size) = header.payload_size
+            && let Ok(size_usize) = usize::try_from(size)
+            && verified_payload.len() > size_usize
+        {
+            verified_payload = verified_payload.slice(..size_usize);
+        }
+
+        if let Some(ce) = &header.content_encoding {
+            let pre = pre_h_encodings(&ce.0);
+            if !pre.is_empty()
+                && let Some(decoded) = decode_single_pdu_layers(&verified_payload, pre)
+            {
+                verified_payload = decoded;
+            }
+        }
+
+        if let Ok((ann_header, _)) = hqfbp_rs::unpack(verified_payload)
+            && let Some(ce) = ann_header.content_encoding
+            && !post_h_encodings(&ce.0).is_empty()
+        {
+            if let Some(pos) = self
+                .announced_encodings
+                .iter()
+                .position(|(encs, _)| encs == &ce.0)
+            {
+                self.announced_encodings.remove(pos);
+            }
+            if self.announced_encodings.len() >= MAX_ANNOUNCED_ENCODINGS {
+                self.announced_encodings.pop_front();
+            }
+            self.announced_encodings.push_back((ce.0, Instant::now()));
+        }
+    }
+
+    fn peek_pdu_header(&mut self, pdu: &[u8]) -> PeekOutcome {
+        let raw = Bytes::copy_from_slice(pdu);
+        if let Ok((h, payload)) = hqfbp_rs::unpack(raw.clone()) {
+            if let Some(ce) = &h.content_encoding
+                && is_incomplete_post_h_fragment(&h, payload.len(), post_h_encodings(&ce.0))
+            {
+                return PeekOutcome::Data {
+                    sender: None,
+                    msg_id: None,
+                    chunk_id: None,
+                };
+            }
+            if h.is_announcement() {
+                let verified_payload = if let Some(ce) = &h.content_encoding {
+                    let post = post_h_encodings(&ce.0);
+                    if post.is_empty() {
+                        Some(payload)
+                    } else {
+                        decode_post_h_for_peek(&raw, post).map(|(_, clean_payload)| clean_payload)
+                    }
+                } else {
+                    Some(payload)
+                };
+                if let Some(clean_payload) = verified_payload {
+                    self.record_announcement_payload(&h, clean_payload);
+                    return PeekOutcome::Announcement;
+                }
+            }
+            return header_peek_outcome(h);
+        }
+
+        if self.announced_encodings.is_empty() && self.peer_encodings.is_empty() {
+            return PeekOutcome::Data {
+                sender: None,
+                msg_id: None,
+                chunk_id: None,
+            };
+        }
+
+        let mut tried_posts: Vec<&[ContentEncoding]> = Vec::new();
+        let mut decoded: Option<(Header, Bytes)> = None;
+
+        // Try newest announcements first, matching Deframer Phase 2 priority.
+        for (encs, _) in self.announced_encodings.iter().rev() {
+            let post = post_h_encodings(encs);
+            if post.is_empty() || tried_posts.contains(&post) {
+                continue;
+            }
+            tried_posts.push(post);
+            if let Some(pair) = decode_post_h_for_peek(&raw, post) {
+                decoded = Some(pair);
+                break;
+            }
+        }
+
+        if decoded.is_none() {
+            let mut fallback: Option<(Header, Bytes)> = None;
+            for (peer_callsign, encs) in &self.peer_encodings {
+                let post = post_h_encodings(encs);
+                if post.is_empty() || tried_posts.contains(&post) {
+                    continue;
+                }
+                tried_posts.push(post);
+                if let Some((h, clean_payload)) = decode_post_h_for_peek(&raw, post) {
+                    if h.src_callsign.as_deref() == Some(peer_callsign.as_str()) {
+                        decoded = Some((h, clean_payload));
+                        break;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some((h, clean_payload));
+                    }
+                }
+            }
+            if decoded.is_none() {
+                decoded = fallback;
+            }
+        }
+
+        if let Some((h, clean_payload)) = decoded {
+            if h.is_announcement() {
+                self.record_announcement_payload(&h, clean_payload);
+                return PeekOutcome::Announcement;
+            }
+            return header_peek_outcome(h);
+        }
+
+        PeekOutcome::Data {
+            sender: None,
+            msg_id: None,
+            chunk_id: None,
+        }
+    }
+
     fn touch_sender(&mut self, sender: &Option<String>) {
         if let Some(pos) = self.lru_senders.iter().position(|s| s == sender) {
             self.lru_senders.remove(pos);
         }
         self.lru_senders.push_back(sender.clone());
+    }
+
+    fn existing_chunk_bytes(
+        &self,
+        sender: &Option<String>,
+        mid: Option<u32>,
+        cid: Option<u32>,
+    ) -> usize {
+        match (mid, cid) {
+            (Some(id), Some(chunk_id)) => self
+                .senders
+                .get(sender)
+                .and_then(|s| s.chunk_bytes.get(&(id, chunk_id)))
+                .copied()
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    fn take_unattributed_from_sender(&mut self, sender: &Option<String>, len: usize) -> usize {
+        let Some(state) = self.senders.get_mut(sender) else {
+            return 0;
+        };
+        let actual = len.min(state.buffered_bytes);
+        state.buffered_bytes = state.buffered_bytes.saturating_sub(actual);
+        self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(actual);
+        actual
+    }
+
+    fn prune_sender_if_empty(&mut self, sender: &Option<String>) {
+        let is_empty = self
+            .senders
+            .get(sender)
+            .is_some_and(|s| s.buffered_bytes == 0 && s.active_message_ids.is_empty());
+        if is_empty {
+            self.senders.remove(sender);
+            if let Some(pos) = self.lru_senders.iter().position(|s| s == sender) {
+                self.lru_senders.remove(pos);
+            }
+        }
+    }
+
+    fn reclaim_session(&mut self, sender: &Option<String>, mid: u32) {
+        if let Some(state) = self.senders.get_mut(sender) {
+            state.active_message_ids.remove(&mid);
+            state.chunk_bytes.retain(|(msg_id, _), _| *msg_id != mid);
+            if let Some(bytes) = state.session_bytes.remove(&mid) {
+                let actual = bytes.min(state.buffered_bytes);
+                state.buffered_bytes = state.buffered_bytes.saturating_sub(actual);
+                self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(actual);
+            }
+        }
+    }
+
+    fn reclaim_expired_sessions(&mut self, expired: &[(Option<String>, u32)]) {
+        for (sender, mid) in expired {
+            self.reclaim_session(sender, *mid);
+        }
+    }
+
+    fn rollback_attributed_pdu(&mut self, attr: AttributedPdu) {
+        if let Some(state) = self.senders.get_mut(&attr.sender) {
+            let actual = attr.len.min(state.buffered_bytes);
+            state.buffered_bytes = state.buffered_bytes.saturating_sub(actual);
+            self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(actual);
+            if let Some(sb) = state.session_bytes.get_mut(&attr.msg_id) {
+                *sb = sb.saturating_sub(actual);
+                if *sb == 0 {
+                    state.session_bytes.remove(&attr.msg_id);
+                    state.active_message_ids.remove(&attr.msg_id);
+                }
+            }
+            if let Some(cid) = attr.chunk_id {
+                state.chunk_bytes.remove(&(attr.msg_id, cid));
+            }
+        }
+        if attr.created_sender || attr.sender.is_none() {
+            self.prune_sender_if_empty(&attr.sender);
+        }
+    }
+
+    fn attribute_pending_pdu(
+        &mut self,
+        orig_sender: Option<String>,
+        unattrib_len: usize,
+        src: Option<String>,
+        mid: Option<u32>,
+        cid: Option<u32>,
+    ) -> Result<Option<AttributedPdu>> {
+        // Move bytes out of `orig_sender` first so pruning, TTL sweeps, cap checks,
+        // and rejection cannot double-subtract from `total_buffered_bytes`.
+        let held_len = self.take_unattributed_from_sender(&orig_sender, unattrib_len);
+        if orig_sender != src {
+            self.prune_sender_if_empty(&orig_sender);
+        }
+
+        let per_sender_cap = self.per_sender_byte_cap();
+        let mut swept_expired = false;
+        let mut prev_len = self.existing_chunk_bytes(&src, mid, cid);
+        let mut dest_buffered = self
+            .senders
+            .get(&src)
+            .map_or(0, |s| s.buffered_bytes)
+            .saturating_sub(prev_len);
+
+        if dest_buffered.saturating_add(held_len) > per_sender_cap {
+            self.sweep_expired(self.session_ttl);
+            swept_expired = true;
+            prev_len = self.existing_chunk_bytes(&src, mid, cid);
+            dest_buffered = self
+                .senders
+                .get(&src)
+                .map_or(0, |s| s.buffered_bytes)
+                .saturating_sub(prev_len);
+            if dest_buffered.saturating_add(held_len) > per_sender_cap {
+                self.prune_sender_if_empty(&orig_sender);
+                return Err(Error::MemoryCapExceeded {
+                    current: dest_buffered.saturating_add(held_len),
+                    max: per_sender_cap,
+                });
+            }
+        }
+
+        if !self.senders.contains_key(&src) && self.senders.len() >= self.max_concurrent_senders {
+            if !swept_expired {
+                self.sweep_expired(self.session_ttl);
+            }
+            if !self.senders.contains_key(&src) && self.senders.len() >= self.max_concurrent_senders
+            {
+                self.evict_oldest_sender(None);
+            }
+        }
+
+        let created_sender = !self.senders.contains_key(&src);
+        self.total_buffered_bytes = self.total_buffered_bytes.saturating_add(held_len);
+        self.touch_sender(&src);
+        let dest_state = self
+            .senders
+            .entry(src.clone())
+            .or_insert_with(|| SenderState {
+                last_active: Instant::now(),
+                buffered_bytes: 0,
+                active_message_ids: HashSet::new(),
+                session_bytes: HashMap::new(),
+                chunk_bytes: HashMap::new(),
+            });
+        dest_state.buffered_bytes = dest_state.buffered_bytes.saturating_add(held_len);
+        dest_state.last_active = Instant::now();
+
+        let Some(id) = mid else {
+            return Ok(None);
+        };
+
+        let session_entry = dest_state.session_bytes.entry(id).or_default();
+        *session_entry = session_entry.saturating_add(held_len);
+        dest_state.active_message_ids.insert(id);
+        let mut replaced = false;
+        if let Some(chunk_id) = cid
+            && let Some(prev_chunk_len) = dest_state.chunk_bytes.insert((id, chunk_id), held_len)
+        {
+            let actual = prev_chunk_len.min(dest_state.buffered_bytes);
+            self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(actual);
+            dest_state.buffered_bytes = dest_state.buffered_bytes.saturating_sub(actual);
+            if let Some(sb) = dest_state.session_bytes.get_mut(&id) {
+                *sb = sb.saturating_sub(actual);
+            }
+            replaced = true;
+        }
+
+        if replaced {
+            Ok(None)
+        } else {
+            Ok(Some(AttributedPdu {
+                sender: src,
+                msg_id: id,
+                chunk_id: cid,
+                len: held_len,
+                created_sender,
+            }))
+        }
     }
 
     fn evict_oldest_sender(&mut self, skip: Option<&Option<String>>) -> bool {
@@ -177,7 +631,8 @@ impl RxSessionManager {
                 oldest_sender, state.buffered_bytes
             );
             // Sweep only expired sessions in the underlying deframer without wiping active senders
-            let _ = self.deframer.cleanup_expired(self.session_ttl);
+            let expired = self.deframer.cleanup_expired(self.session_ttl);
+            self.reclaim_expired_sessions(&expired);
             for mid in state.active_message_ids {
                 debug!("Evicted session for ({:?}, {mid})", oldest_sender);
             }
@@ -200,17 +655,21 @@ impl RxSessionManager {
             });
         }
 
-        // Quick peek at the sender callsign, message ID, and chunk ID if possible
-        let (peek_sender, peek_msg_id, peek_chunk_id) =
-            hqfbp_rs::unpack(Bytes::copy_from_slice(pdu))
-                .ok()
-                .map(|(h, _)| {
-                    let s = h.src_callsign;
-                    let m = h.original_message_id.or(h.message_id);
-                    let c = h.chunk_id;
-                    (s, m, c)
-                })
-                .unwrap_or((None, None, None));
+        // Quick peek at the sender callsign, message ID, and chunk ID (including outer-encoded PDUs)
+        let (peek_sender, peek_msg_id, peek_chunk_id) = match self.peek_pdu_header(pdu) {
+            PeekOutcome::Announcement => {
+                // Verified announcements are processed directly by `Deframer::handle_announcement`
+                // without creating a reassembly session in `Deframer::sessions`.
+                self.deframer.receive_bytes(pdu);
+                self.poll_deframer_events();
+                return Ok(());
+            }
+            PeekOutcome::Data {
+                sender,
+                msg_id,
+                chunk_id,
+            } => (sender, msg_id, chunk_id),
+        };
 
         // Deduplicate chunks belonging to an already completed message
         if let Some(mid) = peek_msg_id
@@ -221,19 +680,25 @@ impl RxSessionManager {
             return Ok(());
         }
 
+        // Reject subsequent chunks of a session previously rejected for exceeding per-sender cap
+        if let Some(mid) = peek_msg_id
+            && self
+                .rejected_sessions
+                .contains_key(&(peek_sender.clone(), mid))
+        {
+            let per_sender_cap = self.per_sender_byte_cap();
+            let sender_buffered = self
+                .senders
+                .get(&peek_sender)
+                .map_or(0, |s| s.buffered_bytes);
+            return Err(Error::MemoryCapExceeded {
+                current: sender_buffered.saturating_add(pdu_len),
+                max: per_sender_cap,
+            });
+        }
+
         let per_sender_cap = self.per_sender_byte_cap();
         let mut swept_expired = false;
-
-        let current_old_chunk_len = |senders: &HashMap<Option<String>, SenderState>| -> usize {
-            match (peek_msg_id, peek_chunk_id) {
-                (Some(mid), Some(cid)) => senders
-                    .get(&peek_sender)
-                    .and_then(|s| s.chunk_bytes.get(&(mid, cid)))
-                    .copied()
-                    .unwrap_or(0),
-                _ => 0,
-            }
-        };
 
         // Ensure we do not exceed sender count limit; clean up TTL-expired sessions first
         if !self.senders.contains_key(&peek_sender)
@@ -249,66 +714,77 @@ impl RxSessionManager {
         }
 
         // Enforce per-sender byte cap (max_in_flight_bytes / 2) to prevent single-sender starvation
-        let mut old_chunk_len = current_old_chunk_len(&self.senders);
+        let mut old_chunk_len = self.existing_chunk_bytes(&peek_sender, peek_msg_id, peek_chunk_id);
         let mut sender_buffered = self
             .senders
             .get(&peek_sender)
             .map_or(0, |s| s.buffered_bytes)
             .saturating_sub(old_chunk_len);
-        if sender_buffered + pdu_len > per_sender_cap {
+        if sender_buffered.saturating_add(pdu_len) > per_sender_cap {
             if !swept_expired {
                 self.sweep_expired(self.session_ttl);
                 swept_expired = true;
-                old_chunk_len = current_old_chunk_len(&self.senders);
+                old_chunk_len = self.existing_chunk_bytes(&peek_sender, peek_msg_id, peek_chunk_id);
                 sender_buffered = self
                     .senders
                     .get(&peek_sender)
                     .map_or(0, |s| s.buffered_bytes)
                     .saturating_sub(old_chunk_len);
             }
-            if sender_buffered + pdu_len > per_sender_cap {
+            if sender_buffered.saturating_add(pdu_len) > per_sender_cap {
                 return Err(Error::MemoryCapExceeded {
-                    current: sender_buffered + pdu_len,
+                    current: sender_buffered.saturating_add(pdu_len),
                     max: per_sender_cap,
                 });
             }
         }
 
         // Ensure we do not exceed total buffer memory limit; clean up TTL-expired sessions first
-        if self.total_buffered_bytes.saturating_sub(old_chunk_len) + pdu_len
+        if self
+            .total_buffered_bytes
+            .saturating_sub(old_chunk_len)
+            .saturating_add(pdu_len)
             > self.max_in_flight_bytes
         {
             if !swept_expired {
                 self.sweep_expired(self.session_ttl);
-                old_chunk_len = current_old_chunk_len(&self.senders);
+                old_chunk_len = self.existing_chunk_bytes(&peek_sender, peek_msg_id, peek_chunk_id);
             }
-            while self.total_buffered_bytes.saturating_sub(old_chunk_len) + pdu_len
+            while self
+                .total_buffered_bytes
+                .saturating_sub(old_chunk_len)
+                .saturating_add(pdu_len)
                 > self.max_in_flight_bytes
             {
                 if !self.evict_oldest_sender(Some(&peek_sender)) {
                     return Err(Error::MemoryCapExceeded {
-                        current: self.total_buffered_bytes.saturating_sub(old_chunk_len) + pdu_len,
+                        current: self
+                            .total_buffered_bytes
+                            .saturating_sub(old_chunk_len)
+                            .saturating_add(pdu_len),
                         max: self.max_in_flight_bytes,
                     });
                 }
+                old_chunk_len = self.existing_chunk_bytes(&peek_sender, peek_msg_id, peek_chunk_id);
             }
         }
 
         // Deduct replaced/duplicate chunk bytes before accounting the incoming chunk
-        if old_chunk_len > 0 {
-            self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(old_chunk_len);
-            if let Some(state) = self.senders.get_mut(&peek_sender) {
-                state.buffered_bytes = state.buffered_bytes.saturating_sub(old_chunk_len);
-                if let Some(mid) = peek_msg_id
-                    && let Some(bytes) = state.session_bytes.get_mut(&mid)
-                {
-                    *bytes = bytes.saturating_sub(old_chunk_len);
-                }
+        if old_chunk_len > 0
+            && let Some(state) = self.senders.get_mut(&peek_sender)
+        {
+            let actual = old_chunk_len.min(state.buffered_bytes);
+            self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(actual);
+            state.buffered_bytes = state.buffered_bytes.saturating_sub(actual);
+            if let Some(mid) = peek_msg_id
+                && let Some(bytes) = state.session_bytes.get_mut(&mid)
+            {
+                *bytes = bytes.saturating_sub(actual);
             }
         }
 
         // Update memory and sender accounting
-        self.total_buffered_bytes += pdu_len;
+        self.total_buffered_bytes = self.total_buffered_bytes.saturating_add(pdu_len);
         self.touch_sender(&peek_sender);
 
         let sender_entry = self
@@ -321,10 +797,11 @@ impl RxSessionManager {
                 session_bytes: HashMap::new(),
                 chunk_bytes: HashMap::new(),
             });
-        sender_entry.buffered_bytes += pdu_len;
+        sender_entry.buffered_bytes = sender_entry.buffered_bytes.saturating_add(pdu_len);
         sender_entry.last_active = Instant::now();
         if let Some(mid) = peek_msg_id {
-            *sender_entry.session_bytes.entry(mid).or_default() += pdu_len;
+            let session_entry = sender_entry.session_bytes.entry(mid).or_default();
+            *session_entry = session_entry.saturating_add(pdu_len);
             sender_entry.active_message_ids.insert(mid);
             if let Some(cid) = peek_chunk_id {
                 sender_entry.chunk_bytes.insert((mid, cid), pdu_len);
@@ -339,56 +816,88 @@ impl RxSessionManager {
 
         // Feed to deframer
         self.deframer.receive_bytes(pdu);
-        self.poll_deframer_events_with_pending(unattributed);
+        self.poll_deframer_events_with_pending(unattributed)?;
 
         Ok(())
     }
 
     fn poll_deframer_events(&mut self) {
-        self.poll_deframer_events_with_pending(None);
+        let _ = self.poll_deframer_events_with_pending(None);
     }
 
     fn poll_deframer_events_with_pending(
         &mut self,
         mut pending_unattributed: Option<(Option<String>, usize)>,
-    ) {
+    ) -> Result<()> {
         let mut last_mid_by_sender: HashMap<Option<String>, u32> = HashMap::new();
+        let mut cap_error: Option<Error> = None;
+        let mut rejected_session: Option<(Option<String>, Option<u32>)> = None;
+        let mut saw_completed_pdu = false;
+        let mut last_attributed: Option<AttributedPdu> = None;
+
         while let Some(ev) = self.deframer.next_event() {
             match ev {
                 Event::PDU(p) => {
                     let src = p.header.src_callsign;
                     let mid = p.header.original_message_id.or(p.header.message_id);
+                    let cid = mid.map(|_| p.header.chunk_id.unwrap_or(0));
                     if let Some(id) = mid {
                         last_mid_by_sender.insert(src.clone(), id);
                     }
-                    if let Some((orig_sender, unattrib_len)) = pending_unattributed.take() {
-                        // Re-attribute outer-encoded PDU bytes once header is decoded
-                        if orig_sender != src {
-                            if let Some(orig_state) = self.senders.get_mut(&orig_sender) {
-                                orig_state.buffered_bytes =
-                                    orig_state.buffered_bytes.saturating_sub(unattrib_len);
-                            }
-                            self.touch_sender(&src);
-                            let dest_state =
-                                self.senders
-                                    .entry(src.clone())
-                                    .or_insert_with(|| SenderState {
-                                        last_active: Instant::now(),
-                                        buffered_bytes: 0,
-                                        active_message_ids: HashSet::new(),
-                                        session_bytes: HashMap::new(),
-                                        chunk_bytes: HashMap::new(),
-                                    });
-                            dest_state.buffered_bytes += unattrib_len;
-                            dest_state.last_active = Instant::now();
-                        }
-                        if let Some(id) = mid
-                            && let Some(state) = self.senders.get_mut(&src)
+
+                    // If this decoded PDU belongs to an already-completed session, do not
+                    // charge `src`; let `Event::Duplicate` (or post-loop cleanup) release
+                    // `pending_unattributed`.
+                    if let Some(id) = mid
+                        && self.completed_sessions.contains_key(&(src.clone(), id))
+                    {
+                        saw_completed_pdu = true;
+                        continue;
+                    }
+
+                    // If this session was already rejected for exceeding per-sender cap,
+                    // drop newly decoded chunks without attributing them to `src`.
+                    if let Some(id) = mid
+                        && self.rejected_sessions.contains_key(&(src.clone(), id))
+                    {
+                        let rejected_len = if let Some((orig_sender, unattrib_len)) =
+                            pending_unattributed.take()
                         {
-                            *state.session_bytes.entry(id).or_default() += unattrib_len;
-                            state.active_message_ids.insert(id);
-                            if let Some(cid) = p.header.chunk_id {
-                                state.chunk_bytes.insert((id, cid), unattrib_len);
+                            let taken =
+                                self.take_unattributed_from_sender(&orig_sender, unattrib_len);
+                            self.prune_sender_if_empty(&orig_sender);
+                            taken
+                        } else {
+                            0
+                        };
+                        let per_sender_cap = self.per_sender_byte_cap();
+                        let dest_buffered = self.senders.get(&src).map_or(0, |s| s.buffered_bytes);
+                        cap_error = Some(Error::MemoryCapExceeded {
+                            current: dest_buffered.saturating_add(rejected_len),
+                            max: per_sender_cap,
+                        });
+                        rejected_session = Some((src, mid));
+                        continue;
+                    }
+
+                    if let Some((orig_sender, unattrib_len)) = pending_unattributed.take() {
+                        match self.attribute_pending_pdu(
+                            orig_sender,
+                            unattrib_len,
+                            src.clone(),
+                            mid,
+                            cid,
+                        ) {
+                            Ok(attributed) => {
+                                last_attributed = attributed;
+                            }
+                            Err(err) => {
+                                if let Some(id) = mid {
+                                    self.rejected_sessions
+                                        .insert((src.clone(), id), Instant::now());
+                                }
+                                cap_error = Some(err);
+                                rejected_session = Some((src, mid));
                             }
                         }
                     }
@@ -401,6 +910,13 @@ impl RxSessionManager {
                         .original_message_id
                         .or(me.header.message_id)
                         .or_else(|| last_mid_by_sender.get(&src).copied());
+                    let persisted_rejected = mid.is_some_and(|id| {
+                        self.rejected_sessions.remove(&(src.clone(), id)).is_some()
+                    });
+                    let is_rejected = persisted_rejected
+                        || rejected_session
+                            .as_ref()
+                            .is_some_and(|(r_src, r_mid)| r_src == &src && r_mid == &mid);
 
                     let p_hash = hash_payload(&me.payload);
                     let dup_key = (src.clone(), p_hash);
@@ -415,24 +931,37 @@ impl RxSessionManager {
                         } else {
                             state.active_message_ids.drain().collect()
                         };
-                        let mut deducted = 0;
+                        let mut deducted = 0usize;
                         let mut found_session = false;
                         for id in &finished_ids {
                             if let Some(bytes) = state.session_bytes.remove(id) {
-                                deducted += bytes;
+                                deducted = deducted.saturating_add(bytes);
                                 found_session = true;
                             }
                             state.chunk_bytes.retain(|(msg_id, _), _| msg_id != id);
                             self.completed_sessions
                                 .insert((src.clone(), *id), completion_time);
                         }
-                        if !found_session {
+                        if !found_session
+                            && !is_rejected
+                            && state.active_message_ids.is_empty()
+                            && state.session_bytes.is_empty()
+                        {
                             deducted = state.buffered_bytes;
                             state.chunk_bytes.clear();
                         }
-                        state.buffered_bytes = state.buffered_bytes.saturating_sub(deducted);
+                        let actual = deducted.min(state.buffered_bytes);
+                        state.buffered_bytes = state.buffered_bytes.saturating_sub(actual);
                         self.total_buffered_bytes =
-                            self.total_buffered_bytes.saturating_sub(deducted);
+                            self.total_buffered_bytes.saturating_sub(actual);
+                    }
+
+                    if is_rejected {
+                        debug!(
+                            "Dropping completed message {:?} from {:?} because chunk exceeded per-sender cap",
+                            mid, src
+                        );
+                        continue;
                     }
 
                     if is_dup_payload {
@@ -452,13 +981,42 @@ impl RxSessionManager {
                     });
                 }
                 Event::SessionExpired(se) => {
+                    // Sessions returned by `Deframer::cleanup_expired` are already reclaimed
+                    // synchronously in `sweep_expired_at` / `evict_oldest_sender`; do not
+                    // reclaim again here or a deferred event could wipe a restarted session
+                    // reusing the same `(src_callsign, original_message_id)`.
                     debug!("HQFBP session expired: {:?}", se);
                 }
                 Event::Duplicate(dup) => {
                     debug!("HQFBP duplicate received: {:?}", dup);
+                    if let Some((orig_sender, unattrib_len)) = pending_unattributed.take() {
+                        let _ = self.take_unattributed_from_sender(&orig_sender, unattrib_len);
+                        self.prune_sender_if_empty(&orig_sender);
+                    } else if let Some(attr) = last_attributed.take()
+                        && attr.sender == dup.src_callsign
+                        && attr.msg_id == dup.original_message_id
+                    {
+                        self.rollback_attributed_pdu(attr);
+                    } else {
+                        self.reclaim_session(&dup.src_callsign, dup.original_message_id);
+                        if dup.src_callsign.is_none() {
+                            self.prune_sender_if_empty(&dup.src_callsign);
+                        }
+                    }
                 }
             }
         }
+
+        if saw_completed_pdu && let Some((orig_sender, unattrib_len)) = pending_unattributed.take()
+        {
+            let _ = self.take_unattributed_from_sender(&orig_sender, unattrib_len);
+            self.prune_sender_if_empty(&orig_sender);
+        }
+
+        if let Some(err) = cap_error {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Drains all completed messages reassembled by the deframer.
@@ -475,6 +1033,7 @@ impl RxSessionManager {
     pub(crate) fn sweep_expired_at(&mut self, now: Instant, timeout: Duration) -> usize {
         let expired = self.deframer.cleanup_expired(timeout);
         let count = expired.len();
+        self.reclaim_expired_sessions(&expired);
 
         // Remove stale senders with expired activity
         let mut stale_senders = Vec::new();
@@ -499,6 +1058,10 @@ impl RxSessionManager {
             .retain(|_, time| now.duration_since(*time) < timeout);
         self.completed_payloads
             .retain(|_, time| now.duration_since(*time) < timeout);
+        self.rejected_sessions
+            .retain(|_, time| now.duration_since(*time) < timeout);
+        self.announced_encodings
+            .retain(|(_, time)| now.duration_since(*time) < timeout);
 
         count
     }
@@ -1363,5 +1926,716 @@ mod tests {
         let completed = mgr.drain_completed_messages();
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].payload.as_ref(), b"Short honest bundle");
+    }
+
+    fn assert_accounting_invariants(mgr: &RxSessionManager) {
+        let sum_buffered: usize = mgr.senders.values().map(|s| s.buffered_bytes).sum();
+        assert_eq!(
+            mgr.total_buffered_bytes, sum_buffered,
+            "total_buffered_bytes drifted from sum of per-sender buffered_bytes"
+        );
+        assert_eq!(
+            mgr.senders.len(),
+            mgr.lru_senders.len(),
+            "lru_senders length out of sync with senders map"
+        );
+        assert!(
+            mgr.total_buffered_bytes <= mgr.max_in_flight_bytes,
+            "total_buffered_bytes exceeded global cap"
+        );
+        assert!(
+            mgr.senders.len() <= mgr.max_concurrent_senders,
+            "sender_count exceeded max_concurrent_senders"
+        );
+
+        let per_sender_cap = mgr.per_sender_byte_cap();
+        for (sender, state) in &mgr.senders {
+            assert!(
+                mgr.lru_senders.contains(sender),
+                "sender {sender:?} missing from lru_senders"
+            );
+            assert!(
+                state.buffered_bytes <= per_sender_cap,
+                "sender {sender:?} buffered {} > per_sender_cap {per_sender_cap}",
+                state.buffered_bytes
+            );
+            let session_sum: usize = state.session_bytes.values().sum();
+            assert!(
+                session_sum <= state.buffered_bytes,
+                "sender {sender:?} session_bytes sum {session_sum} > buffered_bytes {}",
+                state.buffered_bytes
+            );
+            for (&mid, &sb) in &state.session_bytes {
+                let chunk_sum: usize = state
+                    .chunk_bytes
+                    .iter()
+                    .filter(|((m, _), _)| *m == mid)
+                    .map(|(_, &len)| len)
+                    .sum();
+                assert!(
+                    chunk_sum <= sb,
+                    "sender {sender:?} msg {mid} chunk_bytes sum {chunk_sum} > session_bytes {sb}"
+                );
+            }
+        }
+    }
+
+    fn flip_bytes(pdu: &[u8], positions: &[usize]) -> Vec<u8> {
+        let mut out = pdu.to_vec();
+        for &pos in positions {
+            if let Some(byte) = out.get_mut(pos) {
+                *byte ^= 0xFF;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_outer_encoded_retransmitted_chunks_do_not_drift_buffered_bytes()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let outer_encs = vec![
+            ContentEncoding::Chunk(16),
+            ContentEncoding::H,
+            ContentEncoding::ReedSolomon(255, 223),
+            ContentEncoding::Scrambler(0x21),
+        ];
+
+        let mut mgr = RxSessionManager::new(10, 16 * 1024, Duration::from_secs(60));
+        mgr.register_peer_encodings("F4JXQ", outer_encs.clone());
+
+        let mut gen_a = PDUGenerator::new(
+            Some("F4JXQ".to_string()),
+            None,
+            Some(outer_encs.clone()),
+            None,
+            10,
+        );
+        let mut gen_b = PDUGenerator::new(
+            Some("F4JXQ".to_string()),
+            None,
+            Some(outer_encs.clone()),
+            None,
+            20,
+        );
+
+        let payload_a = b"Outer-encoded message A with retransmitted chunks";
+        let payload_b = b"Outer-encoded message B remaining in flight while A finishes";
+        let pdus_a = gen_a.generate(payload_a, None)?;
+        let pdus_b = gen_b.generate(payload_b, None)?;
+        assert!(pdus_a.len() >= 2);
+        assert!(pdus_b.len() >= 2);
+
+        // Confirm PDUs are truly outer-encoded (raw CBOR peek fails)
+        assert!(hqfbp_rs::unpack(Bytes::copy_from_slice(&pdus_a[0])).is_err());
+        assert!(hqfbp_rs::unpack(Bytes::copy_from_slice(&pdus_b[0])).is_err());
+
+        // Start message B first
+        mgr.process_pdu(&pdus_b[0])?;
+        let b0_len = pdus_b[0].len();
+        assert_eq!(mgr.buffered_bytes(), b0_len);
+        assert_eq!(mgr.sender_count(), 1);
+        assert_eq!(mgr.lru_list(), vec![Some("F4JXQ".to_string())]);
+        assert_accounting_invariants(&mgr);
+
+        // Deliver outer-encoded chunk 0 of A with improving, equal, and degraded RS quality
+        // (3 -> 2 -> 1 -> 0 -> 0 -> 1 errors), ensuring neither upgrading nor equal/degraded
+        // retransmits inflate buffered_bytes or leak a `None` sender.
+        let a0_len = pdus_a[0].len();
+        let variants = [
+            flip_bytes(&pdus_a[0], &[0, 5, 10]),
+            flip_bytes(&pdus_a[0], &[0, 5]),
+            flip_bytes(&pdus_a[0], &[0]),
+            pdus_a[0].to_vec(),
+            pdus_a[0].to_vec(),
+            flip_bytes(&pdus_a[0], &[0]),
+        ];
+        for variant in &variants {
+            assert!(hqfbp_rs::unpack(Bytes::copy_from_slice(variant)).is_err());
+            mgr.process_pdu(variant)?;
+            assert_eq!(mgr.buffered_bytes(), b0_len + a0_len);
+            assert_eq!(mgr.sender_count(), 1);
+            assert!(!mgr.senders.contains_key(&None));
+            assert_accounting_invariants(&mgr);
+        }
+
+        // Complete message A: buffered_bytes must equal exact remaining bytes of message B
+        for pdu in &pdus_a[1..] {
+            mgr.process_pdu(pdu)?;
+            assert_accounting_invariants(&mgr);
+        }
+        let completed_a = mgr.drain_completed_messages();
+        assert_eq!(completed_a.len(), 1);
+        assert_eq!(completed_a[0].payload.as_ref(), payload_a);
+        assert_eq!(mgr.buffered_bytes(), b0_len);
+        assert_accounting_invariants(&mgr);
+
+        // Complete message B: buffered_bytes must drop cleanly to 0
+        for pdu in &pdus_b[1..] {
+            mgr.process_pdu(pdu)?;
+            assert_accounting_invariants(&mgr);
+        }
+        let completed_b = mgr.drain_completed_messages();
+        assert_eq!(completed_b.len(), 1);
+        assert_eq!(completed_b[0].payload.as_ref(), payload_b);
+        assert_eq!(mgr.buffered_bytes(), 0);
+        assert_accounting_invariants(&mgr);
+
+        // Repeated identical in-flight retransmits with Crc32 + Scrambler (equal quality)
+        // must keep buffered_bytes constant, never leak `None`, and reach 0 on completion.
+        let scr_encs = vec![
+            ContentEncoding::Chunk(16),
+            ContentEncoding::H,
+            ContentEncoding::Crc32,
+            ContentEncoding::Scrambler(0x21),
+        ];
+        let mut mgr_scr = RxSessionManager::new(10, 1024, Duration::from_secs(60));
+        mgr_scr.register_peer_encodings("F4JXQ", scr_encs.clone());
+        let mut gen_scr =
+            PDUGenerator::new(Some("F4JXQ".to_string()), None, Some(scr_encs), None, 40);
+        let scr_payload = b"Outer-encoded Crc32+Scrambler payload with 20x duplicate chunk 0";
+        let scr_pdus = gen_scr.generate(scr_payload, None)?;
+        assert!(scr_pdus.len() >= 2);
+        assert!(hqfbp_rs::unpack(Bytes::copy_from_slice(&scr_pdus[0])).is_err());
+
+        mgr_scr.process_pdu(&scr_pdus[0])?;
+        let scr_c0_len = scr_pdus[0].len();
+        assert_eq!(mgr_scr.buffered_bytes(), scr_c0_len);
+        for _ in 0..20 {
+            mgr_scr.process_pdu(&scr_pdus[0])?;
+            assert_eq!(mgr_scr.buffered_bytes(), scr_c0_len);
+            assert_eq!(mgr_scr.sender_count(), 1);
+            assert!(!mgr_scr.senders.contains_key(&None));
+            assert_accounting_invariants(&mgr_scr);
+        }
+        for pdu in &scr_pdus[1..] {
+            mgr_scr.process_pdu(pdu)?;
+        }
+        let completed_scr = mgr_scr.drain_completed_messages();
+        assert_eq!(completed_scr.len(), 1);
+        assert_eq!(completed_scr[0].payload.as_ref(), scr_payload);
+        assert_eq!(mgr_scr.buffered_bytes(), 0);
+        assert!(!mgr_scr.senders.contains_key(&None));
+        assert_accounting_invariants(&mgr_scr);
+
+        // Exercise the unpeekable `pending_unattributed` -> `attribute_pending_pdu` replacement
+        // path directly (e.g., when Deframer decodes via an encoding unknown at peek time).
+        let mut mgr_unpeek = RxSessionManager::new(10, 16 * 1024, Duration::from_secs(60));
+        mgr_unpeek
+            .deframer
+            .register_peer_encodings("F4JXQ", outer_encs.clone());
+        let corrupt_a0 = flip_bytes(&pdus_a[0], &[0]);
+        mgr_unpeek.process_pdu(&corrupt_a0)?;
+        assert_eq!(mgr_unpeek.buffered_bytes(), a0_len);
+        assert!(!mgr_unpeek.senders.contains_key(&None));
+        mgr_unpeek.process_pdu(&pdus_a[0])?;
+        assert_eq!(mgr_unpeek.buffered_bytes(), a0_len);
+        assert_eq!(mgr_unpeek.sender_count(), 1);
+        assert!(!mgr_unpeek.senders.contains_key(&None));
+        assert_accounting_invariants(&mgr_unpeek);
+        for pdu in &pdus_a[1..] {
+            mgr_unpeek.process_pdu(pdu)?;
+        }
+        assert_eq!(mgr_unpeek.drain_completed_messages().len(), 1);
+        assert_eq!(mgr_unpeek.buffered_bytes(), 0);
+        assert_accounting_invariants(&mgr_unpeek);
+
+        // Verify incomplete outer-encoded retransmitted session reaches 0 on TTL expiry
+        let mut mgr_exp = RxSessionManager::new(10, 16 * 1024, Duration::from_millis(30));
+        mgr_exp.register_peer_encodings("F4JXQ", outer_encs.clone());
+        let mut gen_c =
+            PDUGenerator::new(Some("F4JXQ".to_string()), None, Some(outer_encs), None, 30);
+        let pdus_c = gen_c.generate(
+            b"Outer-encoded message C that expires before completion",
+            None,
+        )?;
+        let c0_corrupt = flip_bytes(&pdus_c[0], &[1]);
+        mgr_exp.process_pdu(&c0_corrupt)?;
+        mgr_exp.process_pdu(&pdus_c[0])?;
+        assert_eq!(mgr_exp.buffered_bytes(), pdus_c[0].len());
+        assert_eq!(mgr_exp.sender_count(), 1);
+        assert_accounting_invariants(&mgr_exp);
+
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = mgr_exp.sweep_expired_default();
+        assert_eq!(mgr_exp.buffered_bytes(), 0);
+        assert_eq!(mgr_exp.sender_count(), 0);
+        assert_accounting_invariants(&mgr_exp);
+        Ok(())
+    }
+
+    #[test]
+    fn test_outer_encoded_event_duplicate_deducts_and_prunes_none_sender()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let outer_encs = vec![
+            ContentEncoding::Chunk(16),
+            ContentEncoding::H,
+            ContentEncoding::Crc32,
+            ContentEncoding::Scrambler(0x21),
+        ];
+
+        // 1. Unpeekable outer-encoded replay hits Deframer's `Event::Duplicate` with
+        // `pending_unattributed = Some((None, len))`, verifying deduction and `None` pruning.
+        let mut mgr = RxSessionManager::new(10, 4096, Duration::from_secs(60));
+        mgr.deframer
+            .register_peer_encodings("F4JXQ", outer_encs.clone());
+
+        let mut pdu_gen = PDUGenerator::new(
+            Some("F4JXQ".to_string()),
+            None,
+            Some(outer_encs.clone()),
+            None,
+            7,
+        );
+        let payload = b"Completed outer-encoded bundle whose chunks get replayed";
+        let pdus = pdu_gen.generate(payload, None)?;
+        assert!(pdus.len() >= 2);
+        assert!(hqfbp_rs::unpack(Bytes::copy_from_slice(&pdus[0])).is_err());
+
+        for pdu in &pdus {
+            mgr.process_pdu(pdu)?;
+            assert_accounting_invariants(&mgr);
+        }
+        let completed = mgr.drain_completed_messages();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].payload.as_ref(), payload);
+        assert_eq!(mgr.buffered_bytes(), 0);
+        assert_eq!(mgr.sender_count(), 1);
+        assert_eq!(mgr.lru_list(), vec![Some("F4JXQ".to_string())]);
+        assert!(!mgr.senders.contains_key(&None));
+
+        // Replay outer-encoded chunks after completion -> Deframer emits Event::Duplicate.
+        // Pending unattributed bytes must be deducted and `None` sender pruned.
+        for _ in 0..5 {
+            for pdu in &pdus {
+                mgr.process_pdu(pdu)?;
+                assert_eq!(mgr.buffered_bytes(), 0);
+                assert_eq!(mgr.sender_count(), 1);
+                assert!(!mgr.senders.contains_key(&None));
+                assert_eq!(mgr.lru_list(), vec![Some("F4JXQ".to_string())]);
+                assert_accounting_invariants(&mgr);
+            }
+        }
+        assert!(mgr.drain_completed_messages().is_empty());
+
+        // Exercise Event::Duplicate rollback when `completed_sessions` was cleared
+        // while Deframer's `completed_messages` still recognizes the duplicate.
+        mgr.completed_sessions.clear();
+        mgr.process_pdu(&pdus[0])?;
+        assert_eq!(mgr.buffered_bytes(), 0);
+        assert_eq!(mgr.sender_count(), 1);
+        assert!(!mgr.senders.contains_key(&None));
+        assert_accounting_invariants(&mgr);
+        assert!(mgr.drain_completed_messages().is_empty());
+
+        // If `None` already holds unrelated undecoded bytes, Event::Duplicate must only
+        // deduct the duplicate PDU's bytes and preserve the remaining `None` accounting.
+        let noise = vec![0xA5; 19];
+        mgr.process_pdu(&noise)?;
+        assert_eq!(mgr.buffered_bytes(), 19);
+        assert_accounting_invariants(&mgr);
+
+        mgr.process_pdu(&pdus[0])?;
+        assert_eq!(mgr.buffered_bytes(), 19);
+        assert!(mgr.senders.contains_key(&None));
+        assert_accounting_invariants(&mgr);
+
+        // 2. Also verify public `register_peer_encodings` pre-peek replay deduplication.
+        let mut mgr_pub = RxSessionManager::new(10, 4096, Duration::from_secs(60));
+        mgr_pub.register_peer_encodings("F4JXQ", outer_encs);
+        for pdu in &pdus {
+            mgr_pub.process_pdu(pdu)?;
+        }
+        assert_eq!(mgr_pub.drain_completed_messages().len(), 1);
+        assert_eq!(mgr_pub.buffered_bytes(), 0);
+        for pdu in &pdus {
+            mgr_pub.process_pdu(pdu)?;
+            assert_eq!(mgr_pub.buffered_bytes(), 0);
+            assert!(!mgr_pub.senders.contains_key(&None));
+            assert_accounting_invariants(&mgr_pub);
+        }
+        assert!(mgr_pub.drain_completed_messages().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_outer_encoded_reattribution_respects_per_sender_byte_cap()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let outer_encs = vec![
+            ContentEncoding::Chunk(16),
+            ContentEncoding::H,
+            ContentEncoding::Crc32,
+            ContentEncoding::Scrambler(0x21),
+        ];
+
+        // 49 bytes with Chunk(16) yields 4 chunks: 16, 16, 16, and a tiny 1-byte tail chunk!
+        let mut evil_gen = PDUGenerator::new(
+            Some("EVIL".to_string()),
+            None,
+            Some(outer_encs.clone()),
+            None,
+            1,
+        );
+        let mut good_gen = PDUGenerator::new(
+            Some("GOOD".to_string()),
+            None,
+            Some(vec![
+                ContentEncoding::Chunk(64),
+                ContentEncoding::H,
+                ContentEncoding::Crc32,
+                ContentEncoding::Scrambler(0x33),
+            ]),
+            None,
+            2,
+        );
+
+        let evil_pdus =
+            evil_gen.generate(b"0123456789abcdef0123456789abcdef0123456789abcdefX", None)?;
+        let good_payload = b"Honest outer-encoded";
+        let good_pdus = good_gen.generate(good_payload, None)?;
+        assert_eq!(evil_pdus.len(), 4);
+        assert!(evil_pdus[3].len() < evil_pdus[0].len());
+        assert_eq!(good_pdus.len(), 1);
+        assert!(hqfbp_rs::unpack(Bytes::copy_from_slice(&evil_pdus[0])).is_err());
+        assert!(hqfbp_rs::unpack(Bytes::copy_from_slice(&good_pdus[0])).is_err());
+
+        // Cap allows chunk 0 + tiny tail chunk 3, but rejects intermediate chunks 1 & 2.
+        let per_sender_cap = (evil_pdus[0].len() + evil_pdus[3].len()).max(good_pdus[0].len());
+        assert!(evil_pdus[0].len() + evil_pdus[1].len() > per_sender_cap);
+
+        let mut mgr = RxSessionManager::new(10, per_sender_cap * 2, Duration::from_secs(60));
+        mgr.register_peer_encodings("EVIL", outer_encs.clone());
+        mgr.register_peer_encodings(
+            "GOOD",
+            vec![
+                ContentEncoding::Chunk(64),
+                ContentEncoding::H,
+                ContentEncoding::Crc32,
+                ContentEncoding::Scrambler(0x33),
+            ],
+        );
+
+        // Chunk 0 succeeds
+        mgr.process_pdu(&evil_pdus[0])?;
+        assert_eq!(mgr.buffered_bytes(), evil_pdus[0].len());
+        assert_eq!(mgr.sender_count(), 1);
+        assert!(!mgr.senders.contains_key(&None));
+        assert_accounting_invariants(&mgr);
+
+        // Intermediate chunks 1 & 2 exceed per-sender cap and are rejected BEFORE Deframer
+        for mid_chunk in &evil_pdus[1..3] {
+            let err = mgr.process_pdu(mid_chunk);
+            assert!(matches!(
+                err,
+                Err(Error::MemoryCapExceeded { current, max })
+                    if max == per_sender_cap && current == evil_pdus[0].len() + mid_chunk.len()
+            ));
+            assert_eq!(mgr.buffered_bytes(), evil_pdus[0].len());
+            assert!(!mgr.senders.contains_key(&None));
+            assert_accounting_invariants(&mgr);
+        }
+
+        // Small final chunk 3 fits within cap, but because chunks 1 & 2 were never stored
+        // in Deframer, the oversized message MUST NOT reassemble or deliver!
+        mgr.process_pdu(&evil_pdus[3])?;
+        assert!(mgr.drain_completed_messages().is_empty());
+        assert_eq!(
+            mgr.buffered_bytes(),
+            evil_pdus[0].len() + evil_pdus[3].len()
+        );
+        assert_accounting_invariants(&mgr);
+
+        // Honest sender GOOD can still complete using the remaining 50% capacity
+        mgr.process_pdu(&good_pdus[0])?;
+        let completed = mgr.drain_completed_messages();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].payload.as_ref(), good_payload);
+        assert_eq!(
+            mgr.buffered_bytes(),
+            evil_pdus[0].len() + evil_pdus[3].len()
+        );
+        assert_accounting_invariants(&mgr);
+
+        // Unpeekable re-attribution path: >= 3-chunk message whose intermediate chunks
+        // fail re-attribution cap followed by a small final chunk MUST still be rejected
+        // and never delivered (persisted `rejected_sessions`), with `None` pruned.
+        let mut mgr_unpeek = RxSessionManager::new(10, per_sender_cap * 2, Duration::from_secs(60));
+        mgr_unpeek
+            .deframer
+            .register_peer_encodings("EVIL", outer_encs.clone());
+        mgr_unpeek.process_pdu(&evil_pdus[0])?;
+        assert_eq!(mgr_unpeek.buffered_bytes(), evil_pdus[0].len());
+        assert!(!mgr_unpeek.senders.contains_key(&None));
+        for chunk in &evil_pdus[1..] {
+            let err = mgr_unpeek.process_pdu(chunk);
+            assert!(matches!(
+                err,
+                Err(Error::MemoryCapExceeded { max, .. }) if max == per_sender_cap
+            ));
+            assert!(!mgr_unpeek.senders.contains_key(&None));
+            assert_accounting_invariants(&mgr_unpeek);
+        }
+        assert!(mgr_unpeek.drain_completed_messages().is_empty());
+        assert_eq!(mgr_unpeek.buffered_bytes(), 0);
+        assert_accounting_invariants(&mgr_unpeek);
+
+        // Two-chunk unpeekable outer-encoded message whose final chunk exceeds per_sender_cap
+        // must reject, drop the completed message, and synchronize buffered_bytes to 0.
+        let mut two_chunk_gen = PDUGenerator::new(
+            Some("EVIL2".to_string()),
+            None,
+            Some(outer_encs.clone()),
+            None,
+            99,
+        );
+        let two_pdus = two_chunk_gen.generate(b"Two-chunk outer-encoded msg!", None)?;
+        assert_eq!(two_pdus.len(), 2);
+        let tight_cap = two_pdus[0].len() + 2;
+        let mut mgr_two = RxSessionManager::new(10, tight_cap * 2, Duration::from_secs(60));
+        mgr_two
+            .deframer
+            .register_peer_encodings("EVIL2", outer_encs);
+
+        mgr_two.process_pdu(&two_pdus[0])?;
+        assert_eq!(mgr_two.buffered_bytes(), two_pdus[0].len());
+        assert_accounting_invariants(&mgr_two);
+
+        let err_final = mgr_two.process_pdu(&two_pdus[1]);
+        assert!(matches!(
+            err_final,
+            Err(Error::MemoryCapExceeded { max, .. }) if max == tight_cap
+        ));
+        assert!(mgr_two.drain_completed_messages().is_empty());
+        assert_eq!(mgr_two.buffered_bytes(), 0);
+        assert!(!mgr_two.senders.contains_key(&None));
+        assert_accounting_invariants(&mgr_two);
+
+        // Retransmitting an existing outer-encoded chunk when at exact per_sender_cap
+        // must still succeed (both pre-peeked and unpeekable) because prior chunk bytes
+        // are deducted before cap check.
+        let rs_encs = vec![
+            ContentEncoding::Chunk(16),
+            ContentEncoding::H,
+            ContentEncoding::ReedSolomon(255, 223),
+            ContentEncoding::Scrambler(0x21),
+        ];
+        let mut rs_gen = PDUGenerator::new(
+            Some("EXACT".to_string()),
+            None,
+            Some(rs_encs.clone()),
+            None,
+            55,
+        );
+        let rs_pdus = rs_gen.generate(b"Exact boundary outer-encoded retransmit test", None)?;
+        assert!(rs_pdus.len() >= 2);
+        let exact_cap = rs_pdus[0].len();
+        let corrupt_chunk0 = flip_bytes(&rs_pdus[0], &[0]);
+
+        let mut mgr_exact = RxSessionManager::new(10, exact_cap * 2, Duration::from_secs(60));
+        mgr_exact.register_peer_encodings("EXACT", rs_encs.clone());
+        mgr_exact.process_pdu(&corrupt_chunk0)?;
+        assert_eq!(mgr_exact.buffered_bytes(), exact_cap);
+        mgr_exact.process_pdu(&rs_pdus[0])?;
+        assert_eq!(mgr_exact.buffered_bytes(), exact_cap);
+        assert_eq!(mgr_exact.sender_count(), 1);
+        assert!(!mgr_exact.senders.contains_key(&None));
+        assert_accounting_invariants(&mgr_exact);
+
+        let mut mgr_exact_unpeek =
+            RxSessionManager::new(10, exact_cap * 2, Duration::from_secs(60));
+        mgr_exact_unpeek
+            .deframer
+            .register_peer_encodings("EXACT", rs_encs);
+        mgr_exact_unpeek.process_pdu(&corrupt_chunk0)?;
+        assert_eq!(mgr_exact_unpeek.buffered_bytes(), exact_cap);
+        mgr_exact_unpeek.process_pdu(&rs_pdus[0])?;
+        assert_eq!(mgr_exact_unpeek.buffered_bytes(), exact_cap);
+        assert_eq!(mgr_exact_unpeek.sender_count(), 1);
+        assert!(!mgr_exact_unpeek.senders.contains_key(&None));
+        assert_accounting_invariants(&mgr_exact_unpeek);
+        Ok(())
+    }
+
+    #[test]
+    fn test_deferred_session_expired_does_not_wipe_restarted_session()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut mgr = RxSessionManager::new(10, 4096, Duration::from_millis(30));
+        let mut pdu_gen = PDUGenerator::new(
+            Some("STA1".to_string()),
+            None,
+            Some(vec![
+                ContentEncoding::Chunk(16),
+                ContentEncoding::H,
+                ContentEncoding::Crc32,
+            ]),
+            None,
+            1,
+        );
+        let payload = b"Session that expires and restarts with the same message ID";
+        let pdus = pdu_gen.generate(payload, None)?;
+        assert!(pdus.len() >= 2);
+
+        // Feed chunk 0, let it expire, and sweep (leaving Event::SessionExpired in Deframer queue)
+        mgr.process_pdu(&pdus[0])?;
+        assert_eq!(mgr.buffered_bytes(), pdus[0].len());
+        std::thread::sleep(Duration::from_millis(50));
+        let swept = mgr.sweep_expired_default();
+        assert_eq!(swept, 1);
+        assert_eq!(mgr.buffered_bytes(), 0);
+        assert_accounting_invariants(&mgr);
+
+        // Restart the exact same (STA1, 1) session immediately: deferred Event::SessionExpired
+        // must NOT wipe the fresh session's buffered_bytes!
+        mgr.process_pdu(&pdus[0])?;
+        assert_eq!(mgr.buffered_bytes(), pdus[0].len());
+        assert_accounting_invariants(&mgr);
+
+        for pdu in &pdus[1..] {
+            mgr.process_pdu(pdu)?;
+            assert_accounting_invariants(&mgr);
+        }
+        let completed = mgr.drain_completed_messages();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].payload.as_ref(), payload);
+        assert_eq!(mgr.buffered_bytes(), 0);
+        assert_accounting_invariants(&mgr);
+        Ok(())
+    }
+
+    #[test]
+    fn test_implicit_chunk_id_none_deduplicates_with_chunk_zero()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut mgr = RxSessionManager::new(10, 4096, Duration::from_secs(60));
+        let chunk_payload = b"0123456789abcdef";
+
+        let header_implicit = Header {
+            src_callsign: Some("F4JXQ".to_string()),
+            message_id: Some(42),
+            original_message_id: Some(42),
+            total_chunks: Some(2),
+            chunk_id: None,
+            payload_size: Some(chunk_payload.len() as u64),
+            ..Default::default()
+        };
+        let header_explicit = Header {
+            chunk_id: Some(0),
+            ..header_implicit.clone()
+        };
+        let pdu_implicit = hqfbp_rs::pack(&header_implicit, chunk_payload)?;
+        let pdu_explicit = hqfbp_rs::pack(&header_explicit, chunk_payload)?;
+
+        mgr.process_pdu(&pdu_implicit)?;
+        assert_eq!(mgr.buffered_bytes(), pdu_implicit.len());
+        assert_accounting_invariants(&mgr);
+
+        // Retransmitting with chunk_id: None must not inflate buffered_bytes
+        mgr.process_pdu(&pdu_implicit)?;
+        assert_eq!(mgr.buffered_bytes(), pdu_implicit.len());
+        assert_accounting_invariants(&mgr);
+
+        // Retransmitting with explicit chunk_id: Some(0) replaces the same (42, 0) entry
+        mgr.process_pdu(&pdu_explicit)?;
+        assert_eq!(mgr.buffered_bytes(), pdu_explicit.len());
+        assert_accounting_invariants(&mgr);
+        Ok(())
+    }
+
+    #[test]
+    fn test_outer_encoded_hailing_announcement_enforces_dedup_and_cap()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let hailing_encs = vec![
+            ContentEncoding::H,
+            ContentEncoding::Crc32,
+            ContentEncoding::Scrambler(0x21),
+        ];
+        let dynamic_bundle_encs = vec![
+            ContentEncoding::Chunk(16),
+            ContentEncoding::H,
+            ContentEncoding::Crc32,
+            ContentEncoding::Scrambler(0x99),
+        ];
+
+        // 49 bytes with Chunk(16) produces: 1 announcement + 4 chunks (last chunk is tiny)
+        let mut pdu_gen = PDUGenerator::new(
+            Some("F4JXQ".to_string()),
+            None,
+            Some(dynamic_bundle_encs),
+            Some(hailing_encs.clone()),
+            1,
+        );
+        let payload = b"0123456789abcdef0123456789abcdef0123456789abcdefZ";
+        let pdus = pdu_gen.generate(payload, None)?;
+        assert_eq!(pdus.len(), 5);
+        let announcement = &pdus[0];
+        let data_chunks = &pdus[1..];
+        assert!(hqfbp_rs::unpack(Bytes::copy_from_slice(announcement)).is_err());
+        assert!(hqfbp_rs::unpack(Bytes::copy_from_slice(&data_chunks[0])).is_err());
+
+        // 1. Repeated equal-quality retransmits of dynamically-announced chunk 0 stay exact
+        let mut mgr = RxSessionManager::new(10, 4096, Duration::from_secs(60));
+        mgr.register_peer_encodings("__hailing__", hailing_encs.clone());
+
+        mgr.process_pdu(announcement)?;
+        assert_eq!(mgr.buffered_bytes(), 0);
+        assert!(!mgr.senders.contains_key(&None));
+        assert_accounting_invariants(&mgr);
+
+        mgr.process_pdu(&data_chunks[0])?;
+        let c0_len = data_chunks[0].len();
+        assert_eq!(mgr.buffered_bytes(), c0_len);
+        assert_eq!(mgr.sender_count(), 1);
+        assert!(!mgr.senders.contains_key(&None));
+        assert_accounting_invariants(&mgr);
+
+        for _ in 0..10 {
+            mgr.process_pdu(&data_chunks[0])?;
+            assert_eq!(mgr.buffered_bytes(), c0_len);
+            assert_eq!(mgr.sender_count(), 1);
+            assert!(!mgr.senders.contains_key(&None));
+            assert_accounting_invariants(&mgr);
+        }
+
+        for chunk in &data_chunks[1..] {
+            mgr.process_pdu(chunk)?;
+            assert_accounting_invariants(&mgr);
+        }
+        let completed = mgr.drain_completed_messages();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].payload.as_ref(), payload);
+        assert_eq!(mgr.buffered_bytes(), 0);
+        assert!(!mgr.senders.contains_key(&None));
+        assert_accounting_invariants(&mgr);
+
+        // 2. Per-sender cap is enforced BEFORE Deframer on dynamically-announced chunks:
+        // intermediate chunks 1 & 2 are rejected so tiny final chunk 3 cannot complete the bundle.
+        let per_sender_cap = data_chunks[0].len() + data_chunks[3].len();
+        assert!(data_chunks[0].len() + data_chunks[1].len() > per_sender_cap);
+        let mut mgr_cap = RxSessionManager::new(10, per_sender_cap * 2, Duration::from_secs(60));
+        mgr_cap.register_peer_encodings("__hailing__", hailing_encs);
+
+        mgr_cap.process_pdu(announcement)?;
+        assert_eq!(mgr_cap.buffered_bytes(), 0);
+
+        mgr_cap.process_pdu(&data_chunks[0])?;
+        assert_eq!(mgr_cap.buffered_bytes(), data_chunks[0].len());
+        for mid_chunk in &data_chunks[1..3] {
+            let err = mgr_cap.process_pdu(mid_chunk);
+            assert!(matches!(
+                err,
+                Err(Error::MemoryCapExceeded { current, max })
+                    if max == per_sender_cap && current == data_chunks[0].len() + mid_chunk.len()
+            ));
+            assert_eq!(mgr_cap.buffered_bytes(), data_chunks[0].len());
+            assert!(!mgr_cap.senders.contains_key(&None));
+            assert_accounting_invariants(&mgr_cap);
+        }
+
+        mgr_cap.process_pdu(&data_chunks[3])?;
+        assert!(mgr_cap.drain_completed_messages().is_empty());
+        assert_eq!(
+            mgr_cap.buffered_bytes(),
+            data_chunks[0].len() + data_chunks[3].len()
+        );
+        assert_accounting_invariants(&mgr_cap);
+        Ok(())
     }
 }
