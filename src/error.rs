@@ -66,6 +66,14 @@ pub enum Error {
         /// Configured limit in bytes.
         max: usize,
     },
+
+    /// The CLA is paused or disabled and cannot open a contact window.
+    #[error("HQFBP CLA is paused or disabled")]
+    Paused,
+
+    /// Control operation timed out waiting for the driver actor.
+    #[error("driver control operation timed out")]
+    Timeout,
 }
 
 /// A specialized `Result` type for HQFBP CLA operations.

@@ -3,29 +3,43 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use std::vec::Vec;
 
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpSocket, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::interval;
 use tracing::{debug, error, info, warn};
 
 use dtnpm_core::pacing::LeakyBucket;
 use hardy_async::TaskPool;
-use hardy_bpa::cla::{Acceptance, ForwardBundleResult, Sink};
+use hardy_bpa::cla::{Acceptance, ClaAddress, ForwardBundleResult, Sink};
 use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
 use hqfbp_rs::generator::PDUGenerator;
 use hqfbp_rs::kiss::{FEND, KissDecoder};
 
-use crate::address::callsign_to_cla_address;
+use crate::address::{BROADCAST_CALLSIGN, callsign_to_cla_address, is_broadcast_callsign};
 use crate::config::{Config, TransportMode};
 use crate::encoding::ContentEncoding;
 use crate::error::{Error, Result};
 use crate::session::RxSessionManager;
+
+/// Maximum time allowed for a single KISS TCP connect attempt during `StartContact`.
+const KISS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Shared runtime control handles passed from [`crate::HqfbpCla`] into [`Driver::spawn`].
+pub struct DriverHandles {
+    pub abort_notify: Arc<tokio::sync::Notify>,
+    pub abort_flag: Arc<AtomicBool>,
+    pub paused_atomic: Arc<AtomicBool>,
+    pub active_contact_count: Arc<AtomicUsize>,
+    pub local_addr: Arc<std::sync::RwLock<SocketAddr>>,
+    pub telemetry_tx: watch::Sender<HqfbpDriverSnapshot>,
+}
 
 /// Live telemetry snapshot exposed by the HQFBP driver.
 #[derive(Debug, Clone, Default)]
@@ -93,6 +107,17 @@ pub enum DriverCommand {
     Pause { reply_tx: oneshot::Sender<()> },
     /// Resume the driver from `PAUSED_BY_USER`.
     Resume { reply_tx: oneshot::Sender<()> },
+    /// Open a contact window for a remote peer callsign (or broadcast `"CQ"` / `"ALL"`).
+    StartContact {
+        callsign: String,
+        node_id: Option<NodeId>,
+        reply_tx: oneshot::Sender<Result<()>>,
+    },
+    /// Close an active contact window for a remote peer callsign (or broadcast `"CQ"` / `"ALL"`).
+    EndContact {
+        callsign: String,
+        reply_tx: oneshot::Sender<Result<()>>,
+    },
     /// Gracefully shutdown the driver task.
     Shutdown,
 }
@@ -135,6 +160,62 @@ fn encode_kiss_data_frame(port: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
+/// Returns `true` if `callsign` targets broadcast mode (`""`, `"CQ"`, `"ALL"`, case-insensitive).
+pub(crate) fn is_contact_broadcast(callsign: &str) -> bool {
+    is_broadcast_callsign(callsign) || callsign.trim().eq_ignore_ascii_case("ALL")
+}
+
+fn normalize_contact_key(callsign: &str) -> String {
+    if is_contact_broadcast(callsign) {
+        BROADCAST_CALLSIGN.to_string()
+    } else {
+        callsign.trim().to_ascii_uppercase()
+    }
+}
+
+async fn wait_for_pause_signal(abort_notify: &tokio::sync::Notify, paused_atomic: &AtomicBool) {
+    loop {
+        let notified = abort_notify.notified();
+        if paused_atomic.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+async fn send_kiss_init_params<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    port: u8,
+    params: (Option<u8>, Option<u8>, Option<u8>, Option<u8>),
+) {
+    let (tx_delay, persistence, slot_time, tx_tail) = params;
+    if let Some(v) = tx_delay {
+        let _ = writer.write_all(&make_kiss_param_frame(port, 1, v)).await;
+    }
+    if let Some(v) = persistence {
+        let _ = writer.write_all(&make_kiss_param_frame(port, 2, v)).await;
+    }
+    if let Some(v) = slot_time {
+        let _ = writer.write_all(&make_kiss_param_frame(port, 3, v)).await;
+    }
+    if let Some(v) = tx_tail {
+        let _ = writer.write_all(&make_kiss_param_frame(port, 4, v)).await;
+    }
+}
+
+enum TcpLoopExit {
+    Shutdown,
+    Dormant,
+    Reconnect,
+}
+
+#[cfg(feature = "serial")]
+enum SerialLoopExit {
+    Shutdown,
+    Dormant,
+    Disconnected(String),
+}
+
 /// The background task running the HQFBP CLA engine.
 struct KissTcpArgs {
     server_addr: SocketAddr,
@@ -154,7 +235,10 @@ pub struct Driver {
     sink: Arc<dyn Sink>,
     cmd_rx: mpsc::Receiver<DriverCommand>,
     abort_notify: Arc<tokio::sync::Notify>,
-    abort_flag: Arc<std::sync::atomic::AtomicBool>,
+    abort_flag: Arc<AtomicBool>,
+    paused_atomic: Arc<AtomicBool>,
+    active_contact_count: Arc<AtomicUsize>,
+    local_addr: Arc<std::sync::RwLock<SocketAddr>>,
     telemetry_tx: watch::Sender<HqfbpDriverSnapshot>,
     rx_manager: RxSessionManager,
     next_msg_id: u32,
@@ -162,6 +246,8 @@ pub struct Driver {
     addr_to_callsign: HashMap<SocketAddr, String>,
     callsign_to_node: HashMap<String, NodeId>,
     paused: bool,
+    contact_gated: bool,
+    active_contacts: HashMap<String, Vec<ClaAddress>>,
 }
 
 impl Driver {
@@ -171,12 +257,11 @@ impl Driver {
         config: Config,
         sink: Arc<dyn Sink>,
         cmd_rx: mpsc::Receiver<DriverCommand>,
-        abort_notify: Arc<tokio::sync::Notify>,
-        abort_flag: Arc<std::sync::atomic::AtomicBool>,
+        handles: DriverHandles,
         addr_tx: oneshot::Sender<std::io::Result<SocketAddr>>,
         tasks: Arc<TaskPool>,
-        telemetry_tx: watch::Sender<HqfbpDriverSnapshot>,
         initial_paused: bool,
+        contact_gated: bool,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             if let Err(e) = config.validate_callsign() {
@@ -218,26 +303,249 @@ impl Driver {
             rx_manager
                 .register_peer_encodings("__default__", config.default_bundle_encodings.clone());
 
+            handles
+                .paused_atomic
+                .store(initial_paused, Ordering::SeqCst);
+            handles.active_contact_count.store(0, Ordering::SeqCst);
+
             let mut driver = Self {
                 config,
                 sink,
                 cmd_rx,
-                abort_notify,
-                abort_flag,
-                telemetry_tx,
+                abort_notify: handles.abort_notify,
+                abort_flag: handles.abort_flag,
+                paused_atomic: handles.paused_atomic,
+                active_contact_count: handles.active_contact_count,
+                local_addr: handles.local_addr,
+                telemetry_tx: handles.telemetry_tx,
                 rx_manager,
                 next_msg_id: initial_id,
                 callsign_to_addr,
                 addr_to_callsign,
                 callsign_to_node,
                 paused: initial_paused,
+                contact_gated,
+                active_contacts: HashMap::new(),
             };
 
             driver.run(addr_tx, tasks).await;
         })
     }
 
-    fn handle_control_command(&mut self, cmd: DriverCommand) {
+    fn is_dormant(&self) -> bool {
+        self.paused || (self.contact_gated && self.active_contacts.is_empty())
+    }
+
+    fn sync_active_contact_count(&self) {
+        let count = if self.paused {
+            0
+        } else {
+            self.active_contacts.len()
+        };
+        self.active_contact_count.store(count, Ordering::SeqCst);
+    }
+
+    fn set_local_addr(&self, addr: SocketAddr) {
+        *self.local_addr.write().unwrap_or_else(|e| e.into_inner()) = addr;
+    }
+
+    fn update_telemetry(&self, mutate: impl FnOnce(&mut HqfbpDriverSnapshot)) {
+        let mut st = self.telemetry_tx.borrow().clone();
+        mutate(&mut st);
+        st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+        let _ = self.telemetry_tx.send(st);
+    }
+
+    fn resolve_peer_node_id(&self, callsign: &str, explicit: Option<NodeId>) -> Option<NodeId> {
+        if let Some(nid) = explicit {
+            return Some(nid);
+        }
+        if let Some((_, nid)) = self
+            .callsign_to_node
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(callsign))
+        {
+            return Some(nid.clone());
+        }
+        if let Some(peer) = self
+            .config
+            .peers
+            .iter()
+            .find(|p| p.callsign.eq_ignore_ascii_case(callsign))
+            && let Some(ref nid) = peer.node_id
+        {
+            return Some(nid.clone());
+        }
+        let trimmed = callsign.trim();
+        if is_contact_broadcast(trimmed) {
+            None
+        } else {
+            format!("dtn://{}/", trimmed.to_ascii_lowercase())
+                .parse()
+                .ok()
+        }
+    }
+
+    fn resolve_effective_callsign(&self, callsign: &str) -> String {
+        let trimmed = callsign.trim();
+        if let Some(peer) = self
+            .config
+            .peers
+            .iter()
+            .find(|p| p.callsign.eq_ignore_ascii_case(trimmed))
+        {
+            peer.callsign.clone()
+        } else {
+            trimmed.to_ascii_uppercase()
+        }
+    }
+
+    async fn activate_contact(&mut self, callsign: &str, node_id: Option<NodeId>) {
+        let key = normalize_contact_key(callsign);
+        let mut to_advertise: Vec<(ClaAddress, NodeId)> = Vec::new();
+
+        if is_contact_broadcast(callsign) {
+            for peer in &self.config.peers {
+                if let Some(nid) = self.resolve_peer_node_id(&peer.callsign, peer.node_id.clone()) {
+                    let addr = callsign_to_cla_address(&peer.callsign);
+                    if !to_advertise.iter().any(|(a, _)| a == &addr) {
+                        to_advertise.push((addr, nid));
+                    }
+                }
+            }
+            for (cs, nid) in &self.callsign_to_node {
+                let addr = callsign_to_cla_address(cs);
+                if !to_advertise.iter().any(|(a, _)| a == &addr) {
+                    to_advertise.push((addr, nid.clone()));
+                }
+            }
+            if let Some(nid) = node_id {
+                let addr = callsign_to_cla_address(BROADCAST_CALLSIGN);
+                if !to_advertise.iter().any(|(a, _)| a == &addr) {
+                    to_advertise.push((addr, nid));
+                }
+            }
+        } else {
+            let effective_callsign = self.resolve_effective_callsign(callsign);
+            let resolved_node = self.resolve_peer_node_id(&effective_callsign, node_id);
+            if let Some(nid) = resolved_node {
+                self.callsign_to_node
+                    .insert(effective_callsign.clone(), nid.clone());
+                let addr = callsign_to_cla_address(&effective_callsign);
+                to_advertise.push((addr, nid));
+            }
+        }
+
+        let mut advertised_addrs = Vec::with_capacity(to_advertise.len());
+        for (addr, nid) in to_advertise {
+            let _ = self
+                .sink
+                .add_peer(addr.clone(), std::slice::from_ref(&nid))
+                .await;
+            advertised_addrs.push(addr);
+        }
+
+        let entry = self.active_contacts.entry(key).or_default();
+        for addr in advertised_addrs {
+            if !entry.contains(&addr) {
+                entry.push(addr);
+            }
+        }
+        self.abort_flag.store(false, Ordering::SeqCst);
+        self.sync_active_contact_count();
+    }
+
+    async fn deactivate_contact(&mut self, callsign: &str) {
+        let key = normalize_contact_key(callsign);
+        if let Some(removed_addrs) = self.active_contacts.remove(&key) {
+            for addr in removed_addrs {
+                let still_referenced = self
+                    .active_contacts
+                    .values()
+                    .any(|addrs| addrs.contains(&addr));
+                if !still_referenced {
+                    let _ = self.sink.remove_peer(&addr).await;
+                }
+            }
+        }
+        self.sync_active_contact_count();
+        if self.is_dormant() {
+            self.abort_flag.store(true, Ordering::SeqCst);
+            self.abort_notify.notify_waiters();
+            self.update_telemetry(|st| {
+                st.transport_connected = false;
+                st.ptt_tx = false;
+                st.fec_burst = None;
+            });
+        }
+    }
+
+    async fn deactivate_all_contacts(&mut self) {
+        let drained = std::mem::take(&mut self.active_contacts);
+        let mut unique_addrs: Vec<ClaAddress> = Vec::new();
+        for (_, addrs) in drained {
+            for addr in addrs {
+                if !unique_addrs.contains(&addr) {
+                    unique_addrs.push(addr);
+                }
+            }
+        }
+        for addr in unique_addrs {
+            let _ = self.sink.remove_peer(&addr).await;
+        }
+        self.sync_active_contact_count();
+    }
+
+    async fn handle_pause(&mut self, reply_tx: oneshot::Sender<()>) {
+        self.paused = true;
+        self.paused_atomic.store(true, Ordering::SeqCst);
+        self.abort_flag.store(true, Ordering::SeqCst);
+        self.abort_notify.notify_waiters();
+        self.deactivate_all_contacts().await;
+        self.update_telemetry(|st| {
+            st.transport_connected = false;
+            st.ptt_tx = false;
+            st.fec_burst = None;
+        });
+        let _ = reply_tx.send(());
+    }
+
+    fn handle_resume(&mut self, reply_tx: oneshot::Sender<()>) {
+        self.paused = false;
+        self.paused_atomic.store(false, Ordering::SeqCst);
+        self.abort_flag.store(false, Ordering::SeqCst);
+        self.sync_active_contact_count();
+        let _ = reply_tx.send(());
+    }
+
+    async fn connect_kiss_tcp_once(
+        &self,
+        server_addr: SocketAddr,
+        bind_addr: Option<SocketAddr>,
+    ) -> Result<TcpStream> {
+        let socket = if server_addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        if let Some(bind) = bind_addr {
+            let _ = socket.bind(bind);
+        }
+        tokio::select! {
+            () = wait_for_pause_signal(&self.abort_notify, &self.paused_atomic) => {
+                Err(Error::Paused)
+            }
+            res = tokio::time::timeout(KISS_CONNECT_TIMEOUT, socket.connect(server_addr)) => {
+                match res {
+                    Ok(Ok(stream)) => Ok(stream),
+                    Ok(Err(e)) => Err(Error::Io(e)),
+                    Err(_) => Err(Error::Timeout),
+                }
+            }
+        }
+    }
+
+    async fn handle_control_command(&mut self, cmd: DriverCommand) {
         match cmd {
             DriverCommand::SetDefaultEncodings { encodings } => {
                 self.rx_manager
@@ -269,33 +577,33 @@ impl Driver {
                 }
                 self.callsign_to_node.remove(&callsign);
                 self.rx_manager.unregister_peer_encodings(&callsign);
+                let key = normalize_contact_key(&callsign);
+                self.active_contacts.remove(&key);
+                self.sync_active_contact_count();
             }
             DriverCommand::ApplyKissHardware { req: _, reply_tx } => {
-                let mut st = self.telemetry_tx.borrow().clone();
-                st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                let _ = self.telemetry_tx.send(st);
+                self.update_telemetry(|_| {});
                 let _ = reply_tx.send(Err(
                     "KISS SetHardware not supported on this transport".to_string()
                 ));
             }
             DriverCommand::AbortBurst { reply_tx } => {
-                self.abort_flag
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.abort_flag.store(true, Ordering::SeqCst);
                 self.abort_notify.notify_waiters();
                 let _ = reply_tx.send(());
             }
             DriverCommand::Pause { reply_tx } => {
-                self.paused = true;
-                self.abort_flag
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                self.abort_notify.notify_waiters();
-                let _ = reply_tx.send(());
+                self.handle_pause(reply_tx).await;
             }
             DriverCommand::Resume { reply_tx } => {
-                self.paused = false;
-                self.abort_flag
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                let _ = reply_tx.send(());
+                self.handle_resume(reply_tx);
+            }
+            DriverCommand::StartContact { reply_tx, .. } => {
+                let _ = reply_tx.send(Err(Error::Paused));
+            }
+            DriverCommand::EndContact { callsign, reply_tx } => {
+                self.deactivate_contact(&callsign).await;
+                let _ = reply_tx.send(Ok(()));
             }
             DriverCommand::Forward { .. } | DriverCommand::Shutdown => {}
         }
@@ -376,6 +684,96 @@ impl Driver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn transmit_kiss_burst<W: AsyncWriteExt + Unpin>(
+        &mut self,
+        writer: &mut W,
+        port: u8,
+        dst_callsign: Option<String>,
+        encodings: Vec<ContentEncoding>,
+        data: &[u8],
+        leaky_bucket: &mut Option<LeakyBucket>,
+        is_serial: bool,
+    ) -> Result<ForwardBundleResult> {
+        if self.is_dormant() || self.paused_atomic.load(Ordering::SeqCst) {
+            return Ok(ForwardBundleResult::NoNeighbour);
+        }
+        let mut pdu_generator = PDUGenerator::new(
+            self.config.callsign.clone(),
+            dst_callsign,
+            Some(encodings),
+            Some(self.config.hailing_encodings.clone()),
+            self.next_msg_id,
+        );
+        self.next_msg_id = self.next_msg_id.wrapping_add(10);
+
+        let pdus = pdu_generator
+            .generate(data, None)
+            .map_err(|e| Error::Hqfbp(e.to_string()))?;
+
+        if self.paused_atomic.load(Ordering::SeqCst) {
+            return Ok(ForwardBundleResult::NoNeighbour);
+        }
+        self.abort_flag.store(false, Ordering::SeqCst);
+        let total_blocks = pdus.len();
+        let mut ok = true;
+        let mut aborted = false;
+
+        for (idx, pdu) in pdus.into_iter().enumerate() {
+            if self.abort_flag.load(Ordering::SeqCst) || self.paused_atomic.load(Ordering::SeqCst) {
+                aborted = true;
+                break;
+            }
+            let kiss_frame = encode_kiss_data_frame(port, &pdu);
+            if let Some(shaper) = leaky_bucket.as_mut() {
+                tokio::select! {
+                    _ = self.abort_notify.notified() => {
+                        aborted = true;
+                        break;
+                    }
+                    _ = shaper.acquire(kiss_frame.len()) => {}
+                }
+            }
+            if self.abort_flag.load(Ordering::SeqCst) || self.paused_atomic.load(Ordering::SeqCst) {
+                aborted = true;
+                break;
+            }
+            self.update_telemetry(|st| {
+                st.ptt_tx = true;
+                st.fec_burst = Some(dtnpm_core::cla_supervisor::HqfbpBurstDto {
+                    encoding_summary: "HQFBP FEC".to_string(),
+                    emitted_blocks: idx + 1,
+                    total_blocks,
+                });
+                st.tx_frames = st.tx_frames.saturating_add(1);
+            });
+            if let Err(e) = writer.write_all(&kiss_frame).await {
+                if is_serial {
+                    error!("Failed to write serial KISS frame: {e}");
+                } else {
+                    error!("Failed to write KISS TCP frame: {e}");
+                }
+                ok = false;
+                break;
+            }
+        }
+
+        self.update_telemetry(|st| {
+            st.ptt_tx = false;
+            st.fec_burst = None;
+        });
+
+        if aborted {
+            Ok(ForwardBundleResult::NoNeighbour)
+        } else if ok {
+            Ok(ForwardBundleResult::Sent)
+        } else if is_serial {
+            Err(Error::Serial("Serial write error".to_string()))
+        } else {
+            Err(Error::Io(std::io::Error::other("KISS write failed")))
+        }
+    }
+
     async fn run_udp(
         &mut self,
         bind_addr: SocketAddr,
@@ -384,83 +782,234 @@ impl Driver {
         _tasks: Arc<TaskPool>,
     ) {
         let mut addr_sender = Some(addr_tx);
-        while self.paused {
-            if let Some(tx) = addr_sender.take() {
-                let _ = tx.send(Ok(bind_addr));
-            }
-            match self.cmd_rx.recv().await {
-                Some(DriverCommand::Shutdown) | None => return,
-                Some(DriverCommand::Forward { reply_tx, .. }) => {
-                    let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
-                }
-                Some(other) => self.handle_control_command(other),
-            }
-        }
+        let mut pending_socket: Option<UdpSocket> = None;
+        let mut backoff = dtnpm_core::backoff::ExponentialBackoff::new(
+            dtnpm_core::backoff::BackoffConfig::with_bounds(
+                Duration::from_millis(500),
+                Duration::from_secs(15),
+                None,
+            ),
+        );
+        let mut buf = vec![0u8; 65536];
+        let mut sweep_timer = interval(self.config.sweep_interval);
 
-        let socket = match UdpSocket::bind(bind_addr).await {
-            Ok(s) => {
+        'udp_lifecycle: loop {
+            while self.is_dormant() {
+                if let Some(tx) = addr_sender.take() {
+                    self.set_local_addr(bind_addr);
+                    let _ = tx.send(Ok(bind_addr));
+                }
+                self.update_telemetry(|st| {
+                    st.transport_connected = false;
+                    st.ptt_tx = false;
+                    st.fec_burst = None;
+                });
+                match self.cmd_rx.recv().await {
+                    Some(DriverCommand::Shutdown) | None => return,
+                    Some(DriverCommand::Pause { reply_tx }) => {
+                        backoff.reset();
+                        self.handle_pause(reply_tx).await;
+                    }
+                    Some(DriverCommand::Resume { reply_tx }) => {
+                        backoff.reset();
+                        self.handle_resume(reply_tx);
+                    }
+                    Some(DriverCommand::Forward { reply_tx, .. }) => {
+                        let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
+                    }
+                    Some(DriverCommand::StartContact {
+                        callsign,
+                        node_id,
+                        reply_tx,
+                    }) => {
+                        if self.paused {
+                            let _ = reply_tx.send(Err(Error::Paused));
+                            continue;
+                        }
+                        match UdpSocket::bind(bind_addr).await {
+                            Ok(s) => {
+                                backoff.reset();
+                                let local = s.local_addr().unwrap_or(bind_addr);
+                                self.set_local_addr(local);
+                                self.update_telemetry(|st| {
+                                    st.transport_connected = true;
+                                    st.last_error = None;
+                                });
+                                self.activate_contact(&callsign, node_id).await;
+                                pending_socket = Some(s);
+                                let _ = reply_tx.send(Ok(()));
+                            }
+                            Err(e) => {
+                                self.update_telemetry(|st| {
+                                    st.transport_connected = false;
+                                    st.last_error = Some(e.to_string());
+                                });
+                                let _ = reply_tx.send(Err(Error::Io(e)));
+                            }
+                        }
+                    }
+                    Some(DriverCommand::EndContact { callsign, reply_tx }) => {
+                        backoff.reset();
+                        self.deactivate_contact(&callsign).await;
+                        let _ = reply_tx.send(Ok(()));
+                    }
+                    Some(other) => self.handle_control_command(other).await,
+                }
+            }
+
+            let socket = if let Some(s) = pending_socket.take() {
                 let local = s.local_addr().unwrap_or(bind_addr);
+                self.set_local_addr(local);
                 if let Some(tx) = addr_sender.take() {
                     let _ = tx.send(Ok(local));
                 }
                 Arc::new(s)
-            }
-            Err(e) => {
-                if let Some(tx) = addr_sender.take() {
-                    let _ = tx.send(Err(e));
-                }
-                return;
-            }
-        };
-
-        info!(
-            "HQFBP CLA listening on UDP {}",
-            socket.local_addr().unwrap_or(bind_addr)
-        );
-        {
-            let mut st = self.telemetry_tx.borrow().clone();
-            st.transport_connected = true;
-            st.last_error = None;
-            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-            let _ = self.telemetry_tx.send(st);
-        }
-
-        let mut buf = vec![0u8; 65536];
-        let mut sweep_timer = interval(self.config.sweep_interval);
-
-        loop {
-            tokio::select! {
-                _ = sweep_timer.tick() => {
-                    self.rx_manager.sweep_expired(self.config.session_ttl);
-                }
-                res = socket.recv_from(&mut buf) => {
-                    match res {
-                        Ok((n, src_addr)) => {
-                            let packet = &buf[..n];
-                            self.handle_incoming_packet(packet, Some(src_addr)).await;
+            } else {
+                match UdpSocket::bind(bind_addr).await {
+                    Ok(s) => {
+                        backoff.reset();
+                        let local = s.local_addr().unwrap_or(bind_addr);
+                        self.set_local_addr(local);
+                        if let Some(tx) = addr_sender.take() {
+                            let _ = tx.send(Ok(local));
                         }
-                        Err(e) => {
-                            error!("HQFBP UDP recv error: {e}");
+                        Arc::new(s)
+                    }
+                    Err(e) => {
+                        if let Some(tx) = addr_sender.take() {
+                            let _ = tx.send(Err(e));
+                            return;
                         }
+                        let delay = backoff.next_delay().unwrap_or(Duration::from_secs(15));
+                        warn!("HQFBP UDP bind {bind_addr} failed: {e}; retrying in {delay:?}");
+                        self.update_telemetry(|st| {
+                            st.transport_connected = false;
+                            st.last_error = Some(e.to_string());
+                        });
+                        let sleep = tokio::time::sleep(delay);
+                        tokio::pin!(sleep);
+                        loop {
+                            tokio::select! {
+                                () = &mut sleep => break,
+                                cmd = self.cmd_rx.recv() => {
+                                    let Some(cmd) = cmd else { return; };
+                                    match cmd {
+                                        DriverCommand::Shutdown => return,
+                                        DriverCommand::Pause { reply_tx } => {
+                                            backoff.reset();
+                                            self.handle_pause(reply_tx).await;
+                                            break;
+                                        }
+                                        DriverCommand::Resume { reply_tx } => {
+                                            backoff.reset();
+                                            self.handle_resume(reply_tx);
+                                            break;
+                                        }
+                                        DriverCommand::StartContact { reply_tx, .. } => {
+                                            let err = if self.paused {
+                                                Error::Paused
+                                            } else {
+                                                Error::Io(std::io::Error::new(
+                                                    std::io::ErrorKind::NotConnected,
+                                                    "UDP bind pending retry",
+                                                ))
+                                            };
+                                            let _ = reply_tx.send(Err(err));
+                                        }
+                                        DriverCommand::EndContact { callsign, reply_tx } => {
+                                            backoff.reset();
+                                            self.deactivate_contact(&callsign).await;
+                                            let _ = reply_tx.send(Ok(()));
+                                            if self.is_dormant() {
+                                                break;
+                                            }
+                                        }
+                                        DriverCommand::Forward { reply_tx, .. } => {
+                                            let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
+                                        }
+                                        other => self.handle_control_command(other).await,
+                                    }
+                                }
+                            }
+                        }
+                        continue 'udp_lifecycle;
                     }
                 }
-                cmd = self.cmd_rx.recv() => {
-                    let Some(cmd) = cmd else { break; };
-                    match cmd {
-                        DriverCommand::Shutdown => break,
-                        DriverCommand::Forward { bundle_id: _, dst_callsign, encodings, data, reply_tx } => {
-                            if self.paused {
-                                let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
-                                continue;
-                            }
-                            let target_addr = dst_callsign.as_ref()
-                                .and_then(|c| self.callsign_to_addr.get(c).copied())
-                                .or(default_peer);
+            };
 
-                            let outcome = self.transmit_bundle_udp(&socket, target_addr, dst_callsign, encodings, &data).await;
-                            let _ = reply_tx.send(outcome);
+            info!(
+                "HQFBP CLA listening on UDP {}",
+                socket.local_addr().unwrap_or(bind_addr)
+            );
+            self.update_telemetry(|st| {
+                st.transport_connected = true;
+                st.last_error = None;
+            });
+
+            loop {
+                tokio::select! {
+                    _ = sweep_timer.tick() => {
+                        self.rx_manager.sweep_expired(self.config.session_ttl);
+                    }
+                    res = socket.recv_from(&mut buf) => {
+                        match res {
+                            Ok((n, src_addr)) => {
+                                let packet = &buf[..n];
+                                self.handle_incoming_packet(packet, Some(src_addr)).await;
+                            }
+                            Err(e) => {
+                                error!("HQFBP UDP recv error: {e}");
+                            }
                         }
-                        other => self.handle_control_command(other),
+                    }
+                    cmd = self.cmd_rx.recv() => {
+                        let Some(cmd) = cmd else { return; };
+                        match cmd {
+                            DriverCommand::Shutdown => return,
+                            DriverCommand::Pause { reply_tx } => {
+                                backoff.reset();
+                                self.handle_pause(reply_tx).await;
+                                continue 'udp_lifecycle;
+                            }
+                            DriverCommand::Resume { reply_tx } => {
+                                backoff.reset();
+                                self.handle_resume(reply_tx);
+                            }
+                            DriverCommand::StartContact { callsign, node_id, reply_tx } => {
+                                if self.paused {
+                                    let _ = reply_tx.send(Err(Error::Paused));
+                                } else {
+                                    self.activate_contact(&callsign, node_id).await;
+                                    let _ = reply_tx.send(Ok(()));
+                                }
+                            }
+                            DriverCommand::EndContact { callsign, reply_tx } => {
+                                backoff.reset();
+                                self.deactivate_contact(&callsign).await;
+                                let _ = reply_tx.send(Ok(()));
+                                if self.is_dormant() {
+                                    continue 'udp_lifecycle;
+                                }
+                            }
+                            DriverCommand::Forward { bundle_id: _, dst_callsign, encodings, data, reply_tx } => {
+                                if self.is_dormant() || self.paused_atomic.load(Ordering::SeqCst) {
+                                    let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
+                                    continue;
+                                }
+                                let target_addr = dst_callsign.as_ref()
+                                    .and_then(|c| self.callsign_to_addr.get(c).copied())
+                                    .or(default_peer);
+
+                                let outcome = self.transmit_bundle_udp(&socket, target_addr, dst_callsign, encodings, &data).await;
+                                let _ = reply_tx.send(outcome);
+                            }
+                            other => {
+                                self.handle_control_command(other).await;
+                                if self.is_dormant() {
+                                    continue 'udp_lifecycle;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -499,8 +1048,8 @@ impl Driver {
     }
 
     async fn handle_incoming_packet(&mut self, packet: &[u8], _from: Option<SocketAddr>) {
-        if self.paused {
-            debug!("HQFBP driver paused/disabled; dropping incoming packet");
+        if self.is_dormant() {
+            debug!("HQFBP driver paused/dormant; dropping incoming packet");
             return;
         }
         // If the packet is a KISS frame (starts with FEND 0xC0), unwrap it
@@ -572,133 +1121,202 @@ impl Driver {
             dtnpm_core::backoff::BackoffConfig::with_bounds(reconnect_initial, reconnect_max, None),
         );
         let mut addr_sender = Some(addr_tx);
+        let mut pending_stream: Option<TcpStream> = None;
         let mut sweep_timer = interval(self.config.sweep_interval);
 
         'reconnect: loop {
-            while self.paused {
+            while self.is_dormant() {
                 if let Some(tx) = addr_sender.take() {
                     let placeholder =
                         bind_addr.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+                    self.set_local_addr(placeholder);
                     let _ = tx.send(Ok(placeholder));
                 }
+                self.update_telemetry(|st| {
+                    st.transport_connected = false;
+                    st.ptt_tx = false;
+                    st.fec_burst = None;
+                });
                 match self.cmd_rx.recv().await {
                     Some(DriverCommand::Shutdown) | None => return,
                     Some(DriverCommand::Pause { reply_tx }) => {
                         backoff.reset();
-                        self.handle_control_command(DriverCommand::Pause { reply_tx });
+                        self.handle_pause(reply_tx).await;
                     }
                     Some(DriverCommand::Resume { reply_tx }) => {
                         backoff.reset();
-                        self.handle_control_command(DriverCommand::Resume { reply_tx });
+                        self.handle_resume(reply_tx);
                     }
                     Some(DriverCommand::Forward { reply_tx, .. }) => {
                         let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
                     }
-                    Some(other) => self.handle_control_command(other),
-                }
-            }
-            let socket_res = if server_addr.is_ipv4() {
-                TcpSocket::new_v4()
-            } else {
-                TcpSocket::new_v6()
-            };
-
-            let Ok(socket) = socket_res else {
-                if let Some(tx) = addr_sender.take() {
-                    let _ = tx.send(Err(std::io::Error::other("failed to create TCP socket")));
-                }
-                return;
-            };
-
-            if let Some(bind) = bind_addr {
-                let _ = socket.bind(bind);
-            }
-
-            info!("Connecting to KISS TCP server at {server_addr}...");
-            let mut stream = match socket.connect(server_addr).await {
-                Ok(s) => {
-                    info!("Connected to KISS TCP server {server_addr}");
-                    backoff.reset();
-                    {
-                        let mut st = self.telemetry_tx.borrow().clone();
-                        st.transport_connected = true;
-                        st.last_error = None;
-                        st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                        let _ = self.telemetry_tx.send(st);
-                    }
-                    if let Some(tx) = addr_sender.take() {
-                        let _ = tx.send(s.local_addr());
-                    }
-                    s
-                }
-                Err(e) => {
-                    let delay = backoff.next_delay().unwrap_or(reconnect_max);
-                    warn!(
-                        "Failed to connect to KISS TCP {server_addr}: {e}; retrying in {delay:?}"
-                    );
-                    if let Some(tx) = addr_sender.take() {
-                        let placeholder =
-                            bind_addr.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
-                        let _ = tx.send(Ok(placeholder));
-                    }
-                    let sleep = tokio::time::sleep(delay);
-                    tokio::pin!(sleep);
-                    loop {
-                        tokio::select! {
-                            () = &mut sleep => break,
-                            _ = sweep_timer.tick() => {
-                                self.rx_manager.sweep_expired(self.config.session_ttl);
-                            }
-                            cmd = self.cmd_rx.recv() => {
-                                let Some(cmd) = cmd else { return; };
-                                match cmd {
-                                    DriverCommand::Shutdown => return,
-                                    DriverCommand::Pause { reply_tx } => {
-                                        backoff.reset();
-                                        self.handle_control_command(DriverCommand::Pause { reply_tx });
-                                        break;
-                                    }
-                                    DriverCommand::Resume { reply_tx } => {
-                                        backoff.reset();
-                                        self.handle_control_command(DriverCommand::Resume { reply_tx });
-                                        break;
-                                    }
-                                    DriverCommand::Forward { reply_tx, .. } => {
-                                        let _ = reply_tx.send(Err(Error::Io(std::io::Error::new(
-                                            std::io::ErrorKind::NotConnected,
-                                            "KISS TCP connection pending reconnect",
-                                        ))));
-                                    }
-                                    other => self.handle_control_command(other),
+                    Some(DriverCommand::StartContact {
+                        callsign,
+                        node_id,
+                        reply_tx,
+                    }) => {
+                        if self.paused {
+                            let _ = reply_tx.send(Err(Error::Paused));
+                            continue;
+                        }
+                        info!("Opening KISS TCP contact with {callsign} via {server_addr}...");
+                        match self.connect_kiss_tcp_once(server_addr, bind_addr).await {
+                            Ok(mut stream) => {
+                                info!("Connected to KISS TCP server {server_addr}");
+                                backoff.reset();
+                                if let Ok(local) = stream.local_addr() {
+                                    self.set_local_addr(local);
                                 }
+                                send_kiss_init_params(&mut stream, port, params).await;
+                                self.update_telemetry(|st| {
+                                    st.transport_connected = true;
+                                    st.last_error = None;
+                                });
+                                self.activate_contact(&callsign, node_id).await;
+                                pending_stream = Some(stream);
+                                let _ = reply_tx.send(Ok(()));
+                            }
+                            Err(e) => {
+                                warn!("Failed to connect to KISS TCP {server_addr}: {e}");
+                                self.update_telemetry(|st| {
+                                    st.transport_connected = false;
+                                    st.last_error = Some(e.to_string());
+                                });
+                                let _ = reply_tx.send(Err(e));
                             }
                         }
                     }
-                    continue 'reconnect;
+                    Some(DriverCommand::EndContact { callsign, reply_tx }) => {
+                        backoff.reset();
+                        self.deactivate_contact(&callsign).await;
+                        let _ = reply_tx.send(Ok(()));
+                    }
+                    Some(other) => self.handle_control_command(other).await,
                 }
-            };
+            }
 
-            // Send initial KISS parameter frames if configured
-            let (tx_delay, persistence, slot_time, tx_tail) = params;
-            if let Some(v) = tx_delay {
-                let _ = stream.write_all(&make_kiss_param_frame(port, 1, v)).await;
-            }
-            if let Some(v) = persistence {
-                let _ = stream.write_all(&make_kiss_param_frame(port, 2, v)).await;
-            }
-            if let Some(v) = slot_time {
-                let _ = stream.write_all(&make_kiss_param_frame(port, 3, v)).await;
-            }
-            if let Some(v) = tx_tail {
-                let _ = stream.write_all(&make_kiss_param_frame(port, 4, v)).await;
-            }
+            let stream = if let Some(s) = pending_stream.take() {
+                if let Some(tx) = addr_sender.take() {
+                    let _ = tx.send(s.local_addr());
+                }
+                s
+            } else {
+                let socket_res = if server_addr.is_ipv4() {
+                    TcpSocket::new_v4()
+                } else {
+                    TcpSocket::new_v6()
+                };
+
+                let Ok(socket) = socket_res else {
+                    if let Some(tx) = addr_sender.take() {
+                        let _ = tx.send(Err(std::io::Error::other("failed to create TCP socket")));
+                    }
+                    return;
+                };
+
+                if let Some(bind) = bind_addr {
+                    let _ = socket.bind(bind);
+                }
+
+                info!("Connecting to KISS TCP server at {server_addr}...");
+                let mut stream = match socket.connect(server_addr).await {
+                    Ok(s) => {
+                        info!("Connected to KISS TCP server {server_addr}");
+                        backoff.reset();
+                        if let Ok(local) = s.local_addr() {
+                            self.set_local_addr(local);
+                        }
+                        self.update_telemetry(|st| {
+                            st.transport_connected = true;
+                            st.last_error = None;
+                        });
+                        if let Some(tx) = addr_sender.take() {
+                            let _ = tx.send(s.local_addr());
+                        }
+                        s
+                    }
+                    Err(e) => {
+                        let delay = backoff.next_delay().unwrap_or(reconnect_max);
+                        warn!(
+                            "Failed to connect to KISS TCP {server_addr}: {e}; retrying in {delay:?}"
+                        );
+                        self.update_telemetry(|st| {
+                            st.transport_connected = false;
+                            st.last_error = Some(e.to_string());
+                        });
+                        if let Some(tx) = addr_sender.take() {
+                            let placeholder =
+                                bind_addr.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+                            self.set_local_addr(placeholder);
+                            let _ = tx.send(Ok(placeholder));
+                        }
+                        let sleep = tokio::time::sleep(delay);
+                        tokio::pin!(sleep);
+                        loop {
+                            tokio::select! {
+                                () = &mut sleep => break,
+                                _ = sweep_timer.tick() => {
+                                    self.rx_manager.sweep_expired(self.config.session_ttl);
+                                }
+                                cmd = self.cmd_rx.recv() => {
+                                    let Some(cmd) = cmd else { return; };
+                                    match cmd {
+                                        DriverCommand::Shutdown => return,
+                                        DriverCommand::Pause { reply_tx } => {
+                                            backoff.reset();
+                                            self.handle_pause(reply_tx).await;
+                                            break;
+                                        }
+                                        DriverCommand::Resume { reply_tx } => {
+                                            backoff.reset();
+                                            self.handle_resume(reply_tx);
+                                            break;
+                                        }
+                                        DriverCommand::StartContact { reply_tx, .. } => {
+                                            let err = if self.paused {
+                                                Error::Paused
+                                            } else {
+                                                Error::Io(std::io::Error::new(
+                                                    std::io::ErrorKind::NotConnected,
+                                                    "KISS TCP connection pending reconnect",
+                                                ))
+                                            };
+                                            let _ = reply_tx.send(Err(err));
+                                        }
+                                        DriverCommand::EndContact { callsign, reply_tx } => {
+                                            backoff.reset();
+                                            self.deactivate_contact(&callsign).await;
+                                            let _ = reply_tx.send(Ok(()));
+                                            if self.is_dormant() {
+                                                break;
+                                            }
+                                        }
+                                        DriverCommand::Forward { reply_tx, .. } => {
+                                            let _ = reply_tx.send(Err(Error::Io(std::io::Error::new(
+                                                std::io::ErrorKind::NotConnected,
+                                                "KISS TCP connection pending reconnect",
+                                            ))));
+                                        }
+                                        other => self.handle_control_command(other).await,
+                                    }
+                                }
+                            }
+                        }
+                        continue 'reconnect;
+                    }
+                };
+
+                // Send initial KISS parameter frames if configured
+                send_kiss_init_params(&mut stream, port, params).await;
+                stream
+            };
 
             let (mut reader, mut writer) = stream.into_split();
             let mut kiss_decoder = KissDecoder::new();
             let mut read_buf = [0u8; 4096];
             let mut leaky_bucket = rate_limit.map(|rate| LeakyBucket::new(rate, burst_capacity));
 
-            loop {
+            let exit = loop {
                 tokio::select! {
                     _ = sweep_timer.tick() => {
                         self.rx_manager.sweep_expired(self.config.session_ttl);
@@ -707,14 +1325,11 @@ impl Driver {
                         match read_res {
                             Ok(0) => {
                                 warn!("KISS TCP stream closed by remote; reconnecting");
-                                {
-                                    let mut st = self.telemetry_tx.borrow().clone();
+                                self.update_telemetry(|st| {
                                     st.transport_connected = false;
                                     st.ptt_tx = false;
-                                    st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                    let _ = self.telemetry_tx.send(st);
-                                }
-                                break;
+                                });
+                                break TcpLoopExit::Reconnect;
                             }
                             Ok(n) => {
                                 for &byte in &read_buf[..n] {
@@ -724,46 +1339,68 @@ impl Driver {
                                         let cmd_nibble = frame[0] & 0x0F;
                                         if cmd_nibble == 0x00 {
                                             let pdu = &frame[1..];
-                                            let mut st = self.telemetry_tx.borrow().clone();
-                                            st.transport_connected = true;
-                                            st.rx_frames = st.rx_frames.saturating_add(1);
-                                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                            let _ = self.telemetry_tx.send(st);
-                                            self.handle_incoming_packet(pdu, Some(server_addr)).await;
+                                            if !self.is_dormant() {
+                                                self.update_telemetry(|st| {
+                                                    st.transport_connected = true;
+                                                    st.rx_frames = st.rx_frames.saturating_add(1);
+                                                });
+                                                self.handle_incoming_packet(pdu, Some(server_addr)).await;
+                                            }
                                         } else if cmd_nibble == 0x06 {
                                             let decoded = dtnpm_core::kiss_hw::decode_hardware_payload(
                                                 hardware_profile,
                                                 &frame[1..],
                                             );
-                                            let mut st = self.telemetry_tx.borrow().clone();
-                                            st.transport_connected = true;
-                                            st.kiss_hw.apply_decoded(
-                                                decoded,
-                                                dtnpm_core::cla_supervisor::now_epoch_ms(),
-                                            );
-                                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                            let _ = self.telemetry_tx.send(st);
+                                            self.update_telemetry(|st| {
+                                                st.transport_connected = true;
+                                                st.kiss_hw.apply_decoded(
+                                                    decoded,
+                                                    dtnpm_core::cla_supervisor::now_epoch_ms(),
+                                                );
+                                            });
                                         }
                                     }
                                 }
                             }
                             Err(e) => {
                                 warn!("KISS TCP read error: {e}; reconnecting");
-                                {
-                                    let mut st = self.telemetry_tx.borrow().clone();
+                                self.update_telemetry(|st| {
                                     st.transport_connected = false;
                                     st.ptt_tx = false;
-                                    st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                    let _ = self.telemetry_tx.send(st);
-                                }
-                                break;
+                                });
+                                break TcpLoopExit::Reconnect;
                             }
                         }
                     }
                     cmd = self.cmd_rx.recv() => {
-                        let Some(cmd) = cmd else { return; };
+                        let Some(cmd) = cmd else { break TcpLoopExit::Shutdown; };
                         match cmd {
-                            DriverCommand::Shutdown => return,
+                            DriverCommand::Shutdown => break TcpLoopExit::Shutdown,
+                            DriverCommand::Pause { reply_tx } => {
+                                backoff.reset();
+                                self.handle_pause(reply_tx).await;
+                                break TcpLoopExit::Dormant;
+                            }
+                            DriverCommand::Resume { reply_tx } => {
+                                backoff.reset();
+                                self.handle_resume(reply_tx);
+                            }
+                            DriverCommand::StartContact { callsign, node_id, reply_tx } => {
+                                if self.paused {
+                                    let _ = reply_tx.send(Err(Error::Paused));
+                                } else {
+                                    self.activate_contact(&callsign, node_id).await;
+                                    let _ = reply_tx.send(Ok(()));
+                                }
+                            }
+                            DriverCommand::EndContact { callsign, reply_tx } => {
+                                backoff.reset();
+                                self.deactivate_contact(&callsign).await;
+                                let _ = reply_tx.send(Ok(()));
+                                if self.is_dormant() {
+                                    break TcpLoopExit::Dormant;
+                                }
+                            }
                             DriverCommand::ApplyKissHardware { req, reply_tx } => {
                                 let res = match dtnpm_core::kiss_hw::build_kiss_hardware_frames(port, &req) {
                                     Ok(bytes) => match writer.write_all(&bytes).await {
@@ -778,86 +1415,33 @@ impl Driver {
                                 let _ = reply_tx.send(res);
                             }
                             DriverCommand::Forward { bundle_id: _, dst_callsign, encodings, data, reply_tx } => {
-                                if self.paused {
-                                    let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
-                                    continue;
-                                }
-                                let mut pdu_generator = PDUGenerator::new(
-                                    self.config.callsign.clone(),
-                                    dst_callsign,
-                                    Some(encodings),
-                                    Some(self.config.hailing_encodings.clone()),
-                                    self.next_msg_id,
-                                );
-                                self.next_msg_id = self.next_msg_id.wrapping_add(10);
-
-                                match pdu_generator.generate(&data, None) {
-                                    Ok(pdus) => {
-                                        self.abort_flag
-                                            .store(false, std::sync::atomic::Ordering::SeqCst);
-                                        let total_blocks = pdus.len();
-                                        let mut ok = true;
-                                        let mut aborted = false;
-                                        for (idx, pdu) in pdus.into_iter().enumerate() {
-                                            if self
-                                                .abort_flag
-                                                .load(std::sync::atomic::Ordering::SeqCst)
-                                            {
-                                                aborted = true;
-                                                break;
-                                            }
-                                            let kiss_frame = encode_kiss_data_frame(port, &pdu);
-                                            if let Some(ref mut shaper) = leaky_bucket {
-                                                tokio::select! {
-                                                    _ = self.abort_notify.notified() => {
-                                                        aborted = true;
-                                                        break;
-                                                    }
-                                                    _ = shaper.acquire(kiss_frame.len()) => {}
-                                                }
-                                            }
-                                            {
-                                                let mut st = self.telemetry_tx.borrow().clone();
-                                                st.ptt_tx = true;
-                                                st.fec_burst = Some(dtnpm_core::cla_supervisor::HqfbpBurstDto {
-                                                    encoding_summary: "HQFBP FEC".to_string(),
-                                                    emitted_blocks: idx + 1,
-                                                    total_blocks,
-                                                });
-                                                st.tx_frames = st.tx_frames.saturating_add(1);
-                                                st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                                let _ = self.telemetry_tx.send(st);
-                                            }
-                                            if let Err(e) = writer.write_all(&kiss_frame).await {
-                                                error!("Failed to write KISS TCP frame: {e}");
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                        {
-                                            let mut st = self.telemetry_tx.borrow().clone();
-                                            st.ptt_tx = false;
-                                            st.fec_burst = None;
-                                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                            let _ = self.telemetry_tx.send(st);
-                                        }
-                                        if aborted {
-                                            let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
-                                        } else if ok {
-                                            let _ = reply_tx.send(Ok(ForwardBundleResult::Sent));
-                                        } else {
-                                            let _ = reply_tx.send(Err(Error::Io(std::io::Error::other("KISS write failed"))));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = reply_tx.send(Err(Error::Hqfbp(e.to_string())));
-                                    }
+                                let res = self
+                                    .transmit_kiss_burst(
+                                        &mut writer,
+                                        port,
+                                        dst_callsign,
+                                        encodings,
+                                        &data,
+                                        &mut leaky_bucket,
+                                        false,
+                                    )
+                                    .await;
+                                let _ = reply_tx.send(res);
+                            }
+                            other => {
+                                self.handle_control_command(other).await;
+                                if self.is_dormant() {
+                                    break TcpLoopExit::Dormant;
                                 }
                             }
-                            other => self.handle_control_command(other),
                         }
                     }
                 }
+            };
+
+            match exit {
+                TcpLoopExit::Shutdown => return,
+                TcpLoopExit::Dormant | TcpLoopExit::Reconnect => continue 'reconnect,
             }
         }
     }
@@ -879,6 +1463,7 @@ impl Driver {
         use tokio_serial::SerialPortBuilderExt;
 
         let dummy_addr: SocketAddr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        self.set_local_addr(dummy_addr);
         let _ = addr_tx.send(Ok(dummy_addr));
 
         let cancel = tasks.cancel_token().clone();
@@ -889,13 +1474,19 @@ impl Driver {
                 None,
             ),
         );
+        let mut pending_port: Option<tokio_serial::SerialStream> = None;
         let mut leaky_bucket = rate_limit.map(|rate| LeakyBucket::new(rate, burst_capacity));
 
         'serial_reconnect: loop {
             if cancel.is_cancelled() {
                 break;
             }
-            while self.paused {
+            while self.is_dormant() {
+                self.update_telemetry(|st| {
+                    st.transport_connected = false;
+                    st.ptt_tx = false;
+                    st.fec_burst = None;
+                });
                 tokio::select! {
                     _ = cancel.cancelled() => break 'serial_reconnect,
                     cmd = self.cmd_rx.recv() => {
@@ -903,121 +1494,161 @@ impl Driver {
                             Some(DriverCommand::Shutdown) | None => break 'serial_reconnect,
                             Some(DriverCommand::Pause { reply_tx }) => {
                                 backoff.reset();
-                                self.handle_control_command(DriverCommand::Pause { reply_tx });
+                                self.handle_pause(reply_tx).await;
                             }
                             Some(DriverCommand::Resume { reply_tx }) => {
                                 backoff.reset();
-                                self.handle_control_command(DriverCommand::Resume { reply_tx });
+                                self.handle_resume(reply_tx);
                             }
                             Some(DriverCommand::Forward { reply_tx, .. }) => {
                                 let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
                             }
-                            Some(other) => self.handle_control_command(other),
+                            Some(DriverCommand::StartContact {
+                                callsign,
+                                node_id,
+                                reply_tx,
+                            }) => {
+                                if self.paused {
+                                    let _ = reply_tx.send(Err(Error::Paused));
+                                    continue;
+                                }
+                                match tokio_serial::new(&path, baud_rate).open_native_async() {
+                                    Ok(mut s) => {
+                                        backoff.reset();
+                                        info!("Opened KISS serial port {path} at {baud_rate} baud");
+                                        send_kiss_init_params(&mut s, port, params).await;
+                                        self.update_telemetry(|st| {
+                                            st.transport_connected = true;
+                                            st.last_error = None;
+                                        });
+                                        self.activate_contact(&callsign, node_id).await;
+                                        pending_port = Some(s);
+                                        let _ = reply_tx.send(Ok(()));
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("Serial error: {e}");
+                                        warn!("KISS serial open {path} failed: {e}");
+                                        self.update_telemetry(|st| {
+                                            st.transport_connected = false;
+                                            st.ptt_tx = false;
+                                            st.fec_burst = None;
+                                            st.last_error = Some(msg.clone());
+                                        });
+                                        let _ = reply_tx.send(Err(Error::Serial(msg)));
+                                    }
+                                }
+                            }
+                            Some(DriverCommand::EndContact { callsign, reply_tx }) => {
+                                backoff.reset();
+                                self.deactivate_contact(&callsign).await;
+                                let _ = reply_tx.send(Ok(()));
+                            }
+                            Some(other) => self.handle_control_command(other).await,
                         }
                     }
                 }
             }
-            let mut port_stream = match tokio_serial::new(&path, baud_rate).open_native_async() {
-                Ok(s) => {
-                    backoff.reset();
-                    s
-                }
-                Err(e) => {
-                    let delay = backoff.next_delay().unwrap_or(Duration::from_secs(15));
-                    warn!(
-                        "KISS serial open {} failed: {e}; retrying in {:?}",
-                        path, delay
-                    );
-                    {
-                        let mut st = self.telemetry_tx.borrow().clone();
-                        st.transport_connected = false;
-                        st.ptt_tx = false;
-                        st.fec_burst = None;
-                        st.last_error = Some(format!("Serial error: {e}"));
-                        st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                        let _ = self.telemetry_tx.send(st);
+
+            let port_stream = if let Some(s) = pending_port.take() {
+                s
+            } else {
+                let mut port_stream = match tokio_serial::new(&path, baud_rate).open_native_async()
+                {
+                    Ok(s) => {
+                        backoff.reset();
+                        s
                     }
-                    let sleep = tokio::time::sleep(delay);
-                    tokio::pin!(sleep);
-                    loop {
-                        tokio::select! {
-                            _ = cancel.cancelled() => break 'serial_reconnect,
-                            () = &mut sleep => break,
-                            cmd = self.cmd_rx.recv() => {
-                                let Some(cmd) = cmd else { break 'serial_reconnect; };
-                                match cmd {
-                                    DriverCommand::Shutdown => break 'serial_reconnect,
-                                    DriverCommand::Pause { reply_tx } => {
-                                        backoff.reset();
-                                        self.handle_control_command(DriverCommand::Pause { reply_tx });
-                                        break;
+                    Err(e) => {
+                        let delay = backoff.next_delay().unwrap_or(Duration::from_secs(15));
+                        warn!(
+                            "KISS serial open {} failed: {e}; retrying in {:?}",
+                            path, delay
+                        );
+                        self.update_telemetry(|st| {
+                            st.transport_connected = false;
+                            st.ptt_tx = false;
+                            st.fec_burst = None;
+                            st.last_error = Some(format!("Serial error: {e}"));
+                        });
+                        let sleep = tokio::time::sleep(delay);
+                        tokio::pin!(sleep);
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break 'serial_reconnect,
+                                () = &mut sleep => break,
+                                cmd = self.cmd_rx.recv() => {
+                                    let Some(cmd) = cmd else { break 'serial_reconnect; };
+                                    match cmd {
+                                        DriverCommand::Shutdown => break 'serial_reconnect,
+                                        DriverCommand::Pause { reply_tx } => {
+                                            backoff.reset();
+                                            self.handle_pause(reply_tx).await;
+                                            break;
+                                        }
+                                        DriverCommand::Resume { reply_tx } => {
+                                            backoff.reset();
+                                            self.handle_resume(reply_tx);
+                                            break;
+                                        }
+                                        DriverCommand::StartContact { reply_tx, .. } => {
+                                            let err = if self.paused {
+                                                Error::Paused
+                                            } else {
+                                                Error::Serial(
+                                                    "KISS serial connection pending reconnect"
+                                                        .to_string(),
+                                                )
+                                            };
+                                            let _ = reply_tx.send(Err(err));
+                                        }
+                                        DriverCommand::EndContact { callsign, reply_tx } => {
+                                            backoff.reset();
+                                            self.deactivate_contact(&callsign).await;
+                                            let _ = reply_tx.send(Ok(()));
+                                            if self.is_dormant() {
+                                                break;
+                                            }
+                                        }
+                                        DriverCommand::Forward { reply_tx, .. } => {
+                                            let _ = reply_tx.send(Err(Error::Io(std::io::Error::new(
+                                                std::io::ErrorKind::NotConnected,
+                                                "KISS serial connection pending reconnect",
+                                            ))));
+                                        }
+                                        other => self.handle_control_command(other).await,
                                     }
-                                    DriverCommand::Resume { reply_tx } => {
-                                        backoff.reset();
-                                        self.handle_control_command(DriverCommand::Resume { reply_tx });
-                                        break;
-                                    }
-                                    DriverCommand::Forward { reply_tx, .. } => {
-                                        let _ = reply_tx.send(Err(Error::Io(std::io::Error::new(
-                                            std::io::ErrorKind::NotConnected,
-                                            "KISS serial connection pending reconnect",
-                                        ))));
-                                    }
-                                    other => self.handle_control_command(other),
                                 }
                             }
                         }
+                        continue;
                     }
-                    continue;
-                }
+                };
+
+                info!("Opened KISS serial port {} at {} baud", path, baud_rate);
+                self.update_telemetry(|st| {
+                    st.transport_connected = true;
+                    st.last_error = None;
+                });
+
+                // Send initial KISS parameter frames
+                send_kiss_init_params(&mut port_stream, port, params).await;
+                port_stream
             };
-
-            info!("Opened KISS serial port {} at {} baud", path, baud_rate);
-            {
-                let mut st = self.telemetry_tx.borrow().clone();
-                st.transport_connected = true;
-                st.last_error = None;
-                st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                let _ = self.telemetry_tx.send(st);
-            }
-
-            // Send initial KISS parameter frames
-            let (tx_delay, persistence, slot_time, tx_tail) = params;
-            if let Some(v) = tx_delay {
-                let _ = port_stream
-                    .write_all(&make_kiss_param_frame(port, 1, v))
-                    .await;
-            }
-            if let Some(v) = persistence {
-                let _ = port_stream
-                    .write_all(&make_kiss_param_frame(port, 2, v))
-                    .await;
-            }
-            if let Some(v) = slot_time {
-                let _ = port_stream
-                    .write_all(&make_kiss_param_frame(port, 3, v))
-                    .await;
-            }
-            if let Some(v) = tx_tail {
-                let _ = port_stream
-                    .write_all(&make_kiss_param_frame(port, 4, v))
-                    .await;
-            }
 
             let (mut reader, mut writer) = tokio::io::split(port_stream);
             let mut kiss_decoder = KissDecoder::new();
             let mut read_buf = [0u8; 1024];
             let mut sweep_timer = interval(self.config.sweep_interval);
 
-            let disconnect_reason: String = loop {
+            let exit = loop {
                 tokio::select! {
-                    _ = cancel.cancelled() => break 'serial_reconnect,
+                    _ = cancel.cancelled() => break SerialLoopExit::Shutdown,
                     _ = sweep_timer.tick() => {
                         self.rx_manager.sweep_expired(self.config.session_ttl);
                     }
                     read_res = reader.read(&mut read_buf) => {
                         match read_res {
-                            Ok(0) => break "Serial port closed (EOF)".to_string(),
+                            Ok(0) => break SerialLoopExit::Disconnected("Serial port closed (EOF)".to_string()),
                             Ok(n) => {
                                 for &byte in &read_buf[..n] {
                                     if let Some(frame) = kiss_decoder.process_byte(byte)
@@ -1026,39 +1657,64 @@ impl Driver {
                                         let cmd_nibble = frame[0] & 0x0F;
                                         if cmd_nibble == 0x00 {
                                             let pdu = &frame[1..];
-                                            let mut st = self.telemetry_tx.borrow().clone();
-                                            st.transport_connected = true;
-                                            st.rx_frames = st.rx_frames.saturating_add(1);
-                                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                            let _ = self.telemetry_tx.send(st);
-                                            self.handle_incoming_packet(pdu, None).await;
+                                            if !self.is_dormant() {
+                                                self.update_telemetry(|st| {
+                                                    st.transport_connected = true;
+                                                    st.rx_frames = st.rx_frames.saturating_add(1);
+                                                });
+                                                self.handle_incoming_packet(pdu, None).await;
+                                            }
                                         } else if cmd_nibble == 0x06 {
                                             let decoded = dtnpm_core::kiss_hw::decode_hardware_payload(
                                                 hardware_profile,
                                                 &frame[1..],
                                             );
-                                            let mut st = self.telemetry_tx.borrow().clone();
-                                            st.transport_connected = true;
-                                            st.kiss_hw.apply_decoded(
-                                                decoded,
-                                                dtnpm_core::cla_supervisor::now_epoch_ms(),
-                                            );
-                                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                            let _ = self.telemetry_tx.send(st);
+                                            self.update_telemetry(|st| {
+                                                st.transport_connected = true;
+                                                st.kiss_hw.apply_decoded(
+                                                    decoded,
+                                                    dtnpm_core::cla_supervisor::now_epoch_ms(),
+                                                );
+                                            });
                                         }
                                     }
                                 }
                             }
                             Err(e) => {
                                 error!("Serial read error: {e}");
-                                break format!("Serial read error: {e}");
+                                break SerialLoopExit::Disconnected(format!("Serial read error: {e}"));
                             }
                         }
                     }
                     cmd = self.cmd_rx.recv() => {
-                        let Some(cmd) = cmd else { break 'serial_reconnect; };
+                        let Some(cmd) = cmd else { break SerialLoopExit::Shutdown; };
                         match cmd {
-                            DriverCommand::Shutdown => break 'serial_reconnect,
+                            DriverCommand::Shutdown => break SerialLoopExit::Shutdown,
+                            DriverCommand::Pause { reply_tx } => {
+                                backoff.reset();
+                                self.handle_pause(reply_tx).await;
+                                break SerialLoopExit::Dormant;
+                            }
+                            DriverCommand::Resume { reply_tx } => {
+                                backoff.reset();
+                                self.handle_resume(reply_tx);
+                            }
+                            DriverCommand::StartContact { callsign, node_id, reply_tx } => {
+                                if self.paused {
+                                    let _ = reply_tx.send(Err(Error::Paused));
+                                } else {
+                                    self.activate_contact(&callsign, node_id).await;
+                                    let _ = reply_tx.send(Ok(()));
+                                }
+                            }
+                            DriverCommand::EndContact { callsign, reply_tx } => {
+                                backoff.reset();
+                                self.deactivate_contact(&callsign).await;
+                                let _ = reply_tx.send(Ok(()));
+                                if self.is_dormant() {
+                                    break SerialLoopExit::Dormant;
+                                }
+                            }
                             DriverCommand::ApplyKissHardware { req, reply_tx } => {
                                 let res = match dtnpm_core::kiss_hw::build_kiss_hardware_frames(port, &req) {
                                     Ok(bytes) => match writer.write_all(&bytes).await {
@@ -1073,101 +1729,91 @@ impl Driver {
                                 let _ = reply_tx.send(res);
                             }
                             DriverCommand::Forward { bundle_id: _, dst_callsign, encodings, data, reply_tx } => {
-                                if self.paused {
-                                    let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
-                                    continue;
-                                }
-                                let mut pdu_generator = PDUGenerator::new(
-                                    self.config.callsign.clone(),
-                                    dst_callsign,
-                                    Some(encodings),
-                                    Some(self.config.hailing_encodings.clone()),
-                                    self.next_msg_id,
-                                );
-                                self.next_msg_id = self.next_msg_id.wrapping_add(10);
-
-                                match pdu_generator.generate(&data, None) {
-                                    Ok(pdus) => {
-                                        self.abort_flag
-                                            .store(false, std::sync::atomic::Ordering::SeqCst);
-                                        let total_blocks = pdus.len();
-                                        let mut ok = true;
-                                        let mut aborted = false;
-                                        for (idx, pdu) in pdus.into_iter().enumerate() {
-                                            if self
-                                                .abort_flag
-                                                .load(std::sync::atomic::Ordering::SeqCst)
-                                            {
-                                                aborted = true;
-                                                break;
-                                            }
-                                            let kiss_frame = encode_kiss_data_frame(port, &pdu);
-                                            if let Some(ref mut shaper) = leaky_bucket {
-                                                tokio::select! {
-                                                    _ = self.abort_notify.notified() => {
-                                                        aborted = true;
-                                                        break;
-                                                    }
-                                                    _ = shaper.acquire(kiss_frame.len()) => {}
-                                                }
-                                            }
-                                            {
-                                                let mut st = self.telemetry_tx.borrow().clone();
-                                                st.ptt_tx = true;
-                                                st.fec_burst = Some(dtnpm_core::cla_supervisor::HqfbpBurstDto {
-                                                    encoding_summary: "HQFBP FEC".to_string(),
-                                                    emitted_blocks: idx + 1,
-                                                    total_blocks,
-                                                });
-                                                st.tx_frames = st.tx_frames.saturating_add(1);
-                                                st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                                let _ = self.telemetry_tx.send(st);
-                                            }
-                                            if let Err(e) = writer.write_all(&kiss_frame).await {
-                                                error!("Failed to write serial KISS frame: {e}");
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                        {
-                                            let mut st = self.telemetry_tx.borrow().clone();
-                                            st.ptt_tx = false;
-                                            st.fec_burst = None;
-                                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                            let _ = self.telemetry_tx.send(st);
-                                        }
-                                        if aborted {
-                                            let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
-                                        } else if ok {
-                                            let _ = reply_tx.send(Ok(ForwardBundleResult::Sent));
-                                        } else {
-                                            let _ = reply_tx.send(Err(Error::Serial("Serial write error".to_string())));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = reply_tx.send(Err(Error::Hqfbp(e.to_string())));
-                                    }
+                                let res = self
+                                    .transmit_kiss_burst(
+                                        &mut writer,
+                                        port,
+                                        dst_callsign,
+                                        encodings,
+                                        &data,
+                                        &mut leaky_bucket,
+                                        true,
+                                    )
+                                    .await;
+                                let _ = reply_tx.send(res);
+                            }
+                            other => {
+                                self.handle_control_command(other).await;
+                                if self.is_dormant() {
+                                    break SerialLoopExit::Dormant;
                                 }
                             }
-                            other => self.handle_control_command(other),
                         }
                     }
                 }
             };
 
-            {
-                let mut st = self.telemetry_tx.borrow().clone();
+            let disconnect_reason = match exit {
+                SerialLoopExit::Shutdown => break 'serial_reconnect,
+                SerialLoopExit::Dormant => continue 'serial_reconnect,
+                SerialLoopExit::Disconnected(reason) => reason,
+            };
+
+            self.update_telemetry(|st| {
                 st.transport_connected = false;
                 st.ptt_tx = false;
                 st.fec_burst = None;
                 st.last_error = Some(disconnect_reason);
-                st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                let _ = self.telemetry_tx.send(st);
-            }
+            });
             let delay = backoff.next_delay().unwrap_or(Duration::from_secs(15));
-            tokio::select! {
-                _ = cancel.cancelled() => break 'serial_reconnect,
-                _ = tokio::time::sleep(delay) => {}
+            let sleep = tokio::time::sleep(delay);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break 'serial_reconnect,
+                    () = &mut sleep => break,
+                    cmd = self.cmd_rx.recv() => {
+                        let Some(cmd) = cmd else { break 'serial_reconnect; };
+                        match cmd {
+                            DriverCommand::Shutdown => break 'serial_reconnect,
+                            DriverCommand::Pause { reply_tx } => {
+                                backoff.reset();
+                                self.handle_pause(reply_tx).await;
+                                break;
+                            }
+                            DriverCommand::Resume { reply_tx } => {
+                                backoff.reset();
+                                self.handle_resume(reply_tx);
+                                break;
+                            }
+                            DriverCommand::StartContact { reply_tx, .. } => {
+                                let err = if self.paused {
+                                    Error::Paused
+                                } else {
+                                    Error::Serial(
+                                        "KISS serial connection pending reconnect".to_string(),
+                                    )
+                                };
+                                let _ = reply_tx.send(Err(err));
+                            }
+                            DriverCommand::EndContact { callsign, reply_tx } => {
+                                backoff.reset();
+                                self.deactivate_contact(&callsign).await;
+                                let _ = reply_tx.send(Ok(()));
+                                if self.is_dormant() {
+                                    break;
+                                }
+                            }
+                            DriverCommand::Forward { reply_tx, .. } => {
+                                let _ = reply_tx.send(Err(Error::Io(std::io::Error::new(
+                                    std::io::ErrorKind::NotConnected,
+                                    "KISS serial connection pending reconnect",
+                                ))));
+                            }
+                            other => self.handle_control_command(other).await,
+                        }
+                    }
+                }
             }
         }
     }
@@ -1270,7 +1916,13 @@ mod tests {
             sink: Arc::new(CountingSink(dispatches.clone())),
             cmd_rx,
             abort_notify: Arc::new(tokio::sync::Notify::new()),
-            abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            abort_flag: Arc::new(AtomicBool::new(false)),
+            paused_atomic: Arc::new(AtomicBool::new(true)),
+            active_contact_count: Arc::new(AtomicUsize::new(0)),
+            local_addr: Arc::new(std::sync::RwLock::new(SocketAddr::from((
+                [127, 0, 0, 1],
+                0,
+            )))),
             telemetry_tx: tel_tx,
             rx_manager: RxSessionManager::new(16, 1024 * 1024, Duration::from_secs(60)),
             next_msg_id: 1,
@@ -1278,6 +1930,8 @@ mod tests {
             addr_to_callsign: HashMap::new(),
             callsign_to_node: HashMap::new(),
             paused: true,
+            contact_gated: false,
+            active_contacts: HashMap::new(),
         };
         driver
             .handle_incoming_packet(b"\xc0\x00hello\xc0", None)
@@ -1335,7 +1989,10 @@ mod tests {
             sink: Arc::new(NoopSink),
             cmd_rx,
             abort_notify: Arc::new(tokio::sync::Notify::new()),
-            abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            abort_flag: Arc::new(AtomicBool::new(false)),
+            paused_atomic: Arc::new(AtomicBool::new(true)),
+            active_contact_count: Arc::new(AtomicUsize::new(0)),
+            local_addr: Arc::new(std::sync::RwLock::new(bind_addr)),
             telemetry_tx: tel_tx,
             rx_manager: RxSessionManager::new(16, 1024 * 1024, Duration::from_secs(60)),
             next_msg_id: 1,
@@ -1343,6 +2000,8 @@ mod tests {
             addr_to_callsign: HashMap::new(),
             callsign_to_node: HashMap::new(),
             paused: true,
+            contact_gated: false,
+            active_contacts: HashMap::new(),
         };
 
         let (addr_tx, addr_rx) = oneshot::channel();

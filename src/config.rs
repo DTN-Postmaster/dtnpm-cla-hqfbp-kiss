@@ -292,6 +292,17 @@ pub struct Config {
         )
     )]
     pub sweep_interval: Duration,
+
+    /// Optional grace period to drain an in-flight burst at the end of a scheduled contact window.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "dtnpm_core::duration::serde_duration_opt"
+        )
+    )]
+    pub grace_period: Option<Duration>,
 }
 
 impl Default for Config {
@@ -311,6 +322,7 @@ impl Default for Config {
             max_in_flight_bytes: default_max_in_flight_bytes(),
             session_ttl: default_session_ttl(),
             sweep_interval: default_sweep_interval(),
+            grace_period: None,
         }
     }
 }
@@ -379,6 +391,7 @@ mod tests {
             max_in_flight_bytes: default_max_in_flight_bytes(),
             session_ttl: default_session_ttl(),
             sweep_interval: default_sweep_interval(),
+            grace_period: None,
         };
 
         assert_eq!(default_tcp_port(), 0);
