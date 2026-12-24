@@ -29,11 +29,26 @@ jobs:
           repository: loic-fejoz/hqfbp-rs
           path: hqfbp-rs
           ref: feat/remove-max-payload-size
+      - name: Resolve sibling branch refs
+        id: sibling-refs
+        env:
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          OWNER: dtn-postmaster
+        run: |
+          for repo in dtnpm-core; do
+            if [ -n "$HEAD_REF" ] && [ "$HEAD_REF" != "main" ] && [ "$HEAD_REF" != "master" ] \
+              && git ls-remote --exit-code --heads "https://github.com/${OWNER}/${repo}.git" -- "refs/heads/${HEAD_REF}" >/dev/null 2>&1; then
+              echo "${repo}=${HEAD_REF}" >> "$GITHUB_OUTPUT"
+            else
+              echo "${repo}=main" >> "$GITHUB_OUTPUT"
+            fi
+          done
       - name: Checkout dtnpm-core
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-core
           path: dtn-postmaster/dtnpm-core
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-core }}
       - name: Checkout dtnpm-cla-hqfbp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,11 +110,26 @@ jobs:
           repository: loic-fejoz/hqfbp-rs
           path: hqfbp-rs
           ref: feat/remove-max-payload-size
+      - name: Resolve sibling branch refs
+        id: sibling-refs
+        env:
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          OWNER: dtn-postmaster
+        run: |
+          for repo in dtnpm-core; do
+            if [ -n "$HEAD_REF" ] && [ "$HEAD_REF" != "main" ] && [ "$HEAD_REF" != "master" ] \
+              && git ls-remote --exit-code --heads "https://github.com/${OWNER}/${repo}.git" -- "refs/heads/${HEAD_REF}" >/dev/null 2>&1; then
+              echo "${repo}=${HEAD_REF}" >> "$GITHUB_OUTPUT"
+            else
+              echo "${repo}=main" >> "$GITHUB_OUTPUT"
+            fi
+          done
       - name: Checkout dtnpm-core
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-core
           path: dtn-postmaster/dtnpm-core
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-core }}
       - name: Checkout dtnpm-cla-hqfbp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -163,11 +193,26 @@ jobs:
           repository: loic-fejoz/hqfbp-rs
           path: hqfbp-rs
           ref: feat/remove-max-payload-size
+      - name: Resolve sibling branch refs
+        id: sibling-refs
+        env:
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          OWNER: dtn-postmaster
+        run: |
+          for repo in dtnpm-core; do
+            if [ -n "$HEAD_REF" ] && [ "$HEAD_REF" != "main" ] && [ "$HEAD_REF" != "master" ] \
+              && git ls-remote --exit-code --heads "https://github.com/${OWNER}/${repo}.git" -- "refs/heads/${HEAD_REF}" >/dev/null 2>&1; then
+              echo "${repo}=${HEAD_REF}" >> "$GITHUB_OUTPUT"
+            else
+              echo "${repo}=main" >> "$GITHUB_OUTPUT"
+            fi
+          done
       - name: Checkout dtnpm-core
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-core
           path: dtn-postmaster/dtnpm-core
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-core }}
       - name: Checkout dtnpm-cla-hqfbp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -218,11 +263,26 @@ jobs:
           repository: loic-fejoz/hqfbp-rs
           path: hqfbp-rs
           ref: feat/remove-max-payload-size
+      - name: Resolve sibling branch refs
+        id: sibling-refs
+        env:
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          OWNER: dtn-postmaster
+        run: |
+          for repo in dtnpm-core; do
+            if [ -n "$HEAD_REF" ] && [ "$HEAD_REF" != "main" ] && [ "$HEAD_REF" != "master" ] \
+              && git ls-remote --exit-code --heads "https://github.com/${OWNER}/${repo}.git" -- "refs/heads/${HEAD_REF}" >/dev/null 2>&1; then
+              echo "${repo}=${HEAD_REF}" >> "$GITHUB_OUTPUT"
+            else
+              echo "${repo}=main" >> "$GITHUB_OUTPUT"
+            fi
+          done
       - name: Checkout dtnpm-core
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dtn-postmaster/dtnpm-core
           path: dtn-postmaster/dtnpm-core
+          ref: ${{ steps.sibling-refs.outputs.dtnpm-core }}
       - name: Checkout dtnpm-cla-hqfbp-kiss
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
