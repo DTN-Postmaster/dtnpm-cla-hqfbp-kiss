@@ -249,6 +249,14 @@ pub struct Config {
     #[cfg_attr(feature = "serde", serde(default))]
     pub require_callsign: bool,
 
+    /// Allow inbound UDP packets from unknown or non-loopback peers (default: `false`).
+    ///
+    /// When `false`, configured peer `address` entries strictly filter inbound UDP source
+    /// addresses and require `src_callsign` consistency, and unknown non-loopback UDP peers
+    /// are rejected.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub allow_unauthenticated_udp: bool,
+
     /// Underlying physical or network link transport.
     pub transport: TransportMode,
 
@@ -337,6 +345,7 @@ impl Default for Config {
         Self {
             callsign: None,
             require_callsign: false,
+            allow_unauthenticated_udp: false,
             transport: TransportMode::Udp {
                 bind_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 10042)),
                 peer_addr: None,
@@ -412,6 +421,7 @@ mod tests {
         let cfg = Config {
             callsign: Some("F4JXQ".to_string()),
             require_callsign: false,
+            allow_unauthenticated_udp: false,
             transport,
             hailing_encodings: default_hailing_encodings(),
             default_bundle_encodings: default_bundle_encodings(),
@@ -435,6 +445,7 @@ mod tests {
         assert_eq!(cfg.max_completed_messages, 256);
         assert_eq!(cfg.max_dedup_entries, 1024);
         assert_eq!(cfg.max_announced_encodings, 16);
+        assert!(!cfg.allow_unauthenticated_udp);
         assert_eq!(cfg.session_ttl, Duration::from_secs(60));
         assert_eq!(cfg.max_in_flight_bytes, 16 * 1024 * 1024);
         assert_eq!(
@@ -464,6 +475,7 @@ mod tests {
         assert_eq!(cfg.initial_msg_id, 1);
         assert_eq!(cfg.max_in_flight_bytes, 16 * 1024 * 1024);
         assert_eq!(cfg.max_announced_encodings, 16);
+        assert!(!cfg.allow_unauthenticated_udp);
         assert_eq!(cfg.session_ttl, Duration::from_secs(60));
         assert_eq!(
             cfg.hailing_encodings,

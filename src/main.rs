@@ -46,6 +46,10 @@ struct Args {
     /// Explicitly allow unidentified RF operation (missing callsign or N0CALL) for lab/receive-only use
     #[arg(long, conflicts_with = "require_callsign")]
     allow_unidentified_rf: bool,
+
+    /// Allow inbound UDP datagrams from unknown or non-loopback peers (unsafe on untrusted networks)
+    #[arg(long, env = "DTN_HQFBP_ALLOW_UNAUTHENTICATED_UDP")]
+    allow_unauthenticated_udp: bool,
 }
 
 fn load_config(path: Option<&Path>) -> anyhow::Result<Config> {
@@ -72,6 +76,9 @@ fn apply_cli_overrides(cfg: &mut Config, args: &Args) -> anyhow::Result<()> {
         cfg.require_callsign = true;
     } else if args.allow_unidentified_rf {
         cfg.require_callsign = false;
+    }
+    if args.allow_unauthenticated_udp {
+        cfg.allow_unauthenticated_udp = true;
     }
     cfg.validate_callsign().map_err(Into::into)
 }
@@ -197,6 +204,13 @@ mod tests {
         };
         assert!(apply_cli_overrides(&mut cfg_strict, &args_allow).is_ok());
         assert!(!cfg_strict.require_callsign);
+        assert!(!cfg_strict.allow_unauthenticated_udp);
+
+        let args_udp =
+            Args::try_parse_from(["dtnpm-cla-hqfbp-kiss", "--allow-unauthenticated-udp"]).unwrap();
+        let mut cfg_udp = Config::default();
+        assert!(apply_cli_overrides(&mut cfg_udp, &args_udp).is_ok());
+        assert!(cfg_udp.allow_unauthenticated_udp);
 
         // Mutually exclusive flags must fail cleanly
         assert!(
