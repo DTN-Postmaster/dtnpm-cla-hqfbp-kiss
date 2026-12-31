@@ -14,10 +14,34 @@ use hardy_bpv7::bundle::Id;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Visitor};
 
+/// Returns `true` if `enc` is a compression/decompression layer (`Gzip`, `Deflate`, `Brotli`, `Lzma`).
+#[must_use]
+pub const fn is_compression_encoding(enc: &ContentEncoding) -> bool {
+    matches!(
+        enc,
+        ContentEncoding::Gzip
+            | ContentEncoding::Deflate
+            | ContentEncoding::Brotli
+            | ContentEncoding::Lzma
+    )
+}
+
+/// Returns `true` if `encs` places any compression/decompression layer after the `H` header boundary.
+#[must_use]
+pub fn has_post_h_compression(encs: &[ContentEncoding]) -> bool {
+    if let Some(pos) = encs.iter().position(|e| matches!(e, ContentEncoding::H)) {
+        encs.get(pos + 1..)
+            .is_some_and(|post| post.iter().any(is_compression_encoding))
+    } else {
+        false
+    }
+}
+
 /// Parses a comma-separated or space-separated list of encoding strings using `hqfbp_rs::parse_encodings`.
 ///
 /// # Errors
-/// Returns an error string if any of the tokenized encodings cannot be parsed or are unrecognized.
+/// Returns an error string if any of the tokenized encodings cannot be parsed, are unrecognized,
+/// or place a compression layer after the `H` header boundary.
 pub fn parse_encodings_from_str(s: &str) -> core::result::Result<Vec<ContentEncoding>, String> {
     let normalized = s.replace("crc(32)", "crc32").replace("crc(16)", "crc16");
     let encs = hqfbp_rs::parse_encodings(&normalized);
@@ -28,6 +52,12 @@ pub fn parse_encodings_from_str(s: &str) -> core::result::Result<Vec<ContentEnco
         if let ContentEncoding::OtherInteger(i) = enc {
             return Err(format!("invalid or unrecognized encoding integer: {i}"));
         }
+    }
+    if has_post_h_compression(&encs) {
+        return Err(
+            "compression encodings (gzip, deflate, br, lzma) are only permitted before 'h'"
+                .to_string(),
+        );
     }
     Ok(encs)
 }
@@ -189,6 +219,19 @@ mod tests {
         assert_eq!(encs[2], ContentEncoding::Crc32);
         assert_eq!(encs[3], ContentEncoding::H);
         assert_eq!(encs[4], ContentEncoding::ReedSolomon(255, 233));
+
+        for bad in [
+            "h, gzip",
+            "h, deflate",
+            "h, br",
+            "h, lzma",
+            "chunk(64), h, crc32, gzip",
+        ] {
+            assert!(
+                parse_encodings_from_str(bad).is_err(),
+                "expected post-H compression '{bad}' to be rejected"
+            );
+        }
     }
 
     #[test]

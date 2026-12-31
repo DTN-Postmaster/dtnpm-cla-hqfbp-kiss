@@ -279,7 +279,8 @@ impl Driver {
                 config.session_ttl,
                 config.max_completed_messages,
                 config.max_dedup_entries,
-            );
+            )
+            .with_max_announced_encodings(config.max_announced_encodings);
 
             let mut callsign_to_addr = HashMap::new();
             let mut addr_to_callsign = HashMap::new();

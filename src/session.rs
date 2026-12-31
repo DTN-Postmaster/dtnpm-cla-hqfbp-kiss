@@ -13,9 +13,11 @@ use tracing::{debug, warn};
 use hqfbp_rs::deframer::{Deframer, Event};
 use hqfbp_rs::{ContentEncoding, Header};
 
+use crate::encoding::{has_post_h_compression, is_compression_encoding};
 use crate::error::{Error, Result};
 
-const MAX_ANNOUNCED_ENCODINGS: usize = 128;
+/// Default maximum number of distinct announced encoding pipelines cached.
+pub const DEFAULT_MAX_ANNOUNCED_ENCODINGS: usize = 16;
 
 /// Default maximum number of completed messages buffered awaiting drain.
 pub const DEFAULT_MAX_COMPLETED_MESSAGES: usize = 256;
@@ -165,6 +167,7 @@ enum PeekOutcome {
         chunk_id: Option<u32>,
         matched_peer_encoding: Option<String>,
     },
+    Rejected(Error),
 }
 
 fn hash_payload(data: &[u8]) -> u64 {
@@ -205,7 +208,19 @@ fn is_incomplete_post_h_fragment(
     false
 }
 
-fn decode_single_pdu_layers(raw: &Bytes, encs: &[ContentEncoding]) -> Option<Bytes> {
+#[derive(Debug, PartialEq, Eq)]
+enum DecodeLayerError {
+    Failed,
+    PostHDecompressionForbidden,
+    DecompressedCapExceeded { size: usize, max: usize },
+}
+
+fn decode_single_pdu_layers(
+    raw: &Bytes,
+    encs: &[ContentEncoding],
+    allow_decompression: bool,
+    max_decompressed_bytes: usize,
+) -> core::result::Result<Bytes, DecodeLayerError> {
     let mut data = raw.clone();
     for enc in encs.iter().rev() {
         match enc {
@@ -218,45 +233,87 @@ fn decode_single_pdu_layers(raw: &Bytes, encs: &[ContentEncoding]) -> Option<Byt
                 data = Bytes::from(hqfbp_rs::codec::scr_xor(&data, *poly));
             }
             ContentEncoding::Crc32 => {
-                let split_at = data.len().checked_sub(4)?;
+                let split_at = data.len().checked_sub(4).ok_or(DecodeLayerError::Failed)?;
                 let payload = data.slice(..split_at);
-                let expected = data.get(split_at..)?;
+                let expected = data.get(split_at..).ok_or(DecodeLayerError::Failed)?;
                 if hqfbp_rs::codec::crc32_std(&payload) != expected {
-                    return None;
+                    return Err(DecodeLayerError::Failed);
                 }
                 data = payload;
             }
             ContentEncoding::Crc16 => {
-                let split_at = data.len().checked_sub(2)?;
+                let split_at = data.len().checked_sub(2).ok_or(DecodeLayerError::Failed)?;
                 let payload = data.slice(..split_at);
-                let expected = data.get(split_at..)?;
+                let expected = data.get(split_at..).ok_or(DecodeLayerError::Failed)?;
                 if hqfbp_rs::codec::crc16_ccitt(&payload) != expected {
-                    return None;
+                    return Err(DecodeLayerError::Failed);
                 }
                 data = payload;
             }
             ContentEncoding::ReedSolomon(n, k) => {
-                let (decoded, _) = hqfbp_rs::codec::rs_decode(&data, *n, *k).ok()?;
+                let (decoded, _) = hqfbp_rs::codec::rs_decode(&data, *n, *k)
+                    .map_err(|_| DecodeLayerError::Failed)?;
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Conv(k_val, rate) => {
-                let (decoded, _) = hqfbp_rs::codec::conv_decode(&data, *k_val, rate).ok()?;
+                let (decoded, _) = hqfbp_rs::codec::conv_decode(&data, *k_val, rate)
+                    .map_err(|_| DecodeLayerError::Failed)?;
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Gzip => {
-                let decoded = hqfbp_rs::codec::gzip_decompress(&data).ok()?;
+                if !allow_decompression {
+                    return Err(DecodeLayerError::PostHDecompressionForbidden);
+                }
+                let decoded = hqfbp_rs::codec::gzip_decompress(&data)
+                    .map_err(|_| DecodeLayerError::Failed)?;
+                if decoded.len() > max_decompressed_bytes {
+                    return Err(DecodeLayerError::DecompressedCapExceeded {
+                        size: decoded.len(),
+                        max: max_decompressed_bytes,
+                    });
+                }
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Deflate => {
-                let decoded = hqfbp_rs::codec::deflate_decompress(&data).ok()?;
+                if !allow_decompression {
+                    return Err(DecodeLayerError::PostHDecompressionForbidden);
+                }
+                let decoded = hqfbp_rs::codec::deflate_decompress(&data)
+                    .map_err(|_| DecodeLayerError::Failed)?;
+                if decoded.len() > max_decompressed_bytes {
+                    return Err(DecodeLayerError::DecompressedCapExceeded {
+                        size: decoded.len(),
+                        max: max_decompressed_bytes,
+                    });
+                }
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Brotli => {
-                let decoded = hqfbp_rs::codec::brotli_decompress(&data).ok()?;
+                if !allow_decompression {
+                    return Err(DecodeLayerError::PostHDecompressionForbidden);
+                }
+                let decoded = hqfbp_rs::codec::brotli_decompress(&data)
+                    .map_err(|_| DecodeLayerError::Failed)?;
+                if decoded.len() > max_decompressed_bytes {
+                    return Err(DecodeLayerError::DecompressedCapExceeded {
+                        size: decoded.len(),
+                        max: max_decompressed_bytes,
+                    });
+                }
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Lzma => {
-                let decoded = hqfbp_rs::codec::lzma_decompress(&data).ok()?;
+                if !allow_decompression {
+                    return Err(DecodeLayerError::PostHDecompressionForbidden);
+                }
+                let decoded = hqfbp_rs::codec::lzma_decompress(&data)
+                    .map_err(|_| DecodeLayerError::Failed)?;
+                if decoded.len() > max_decompressed_bytes {
+                    return Err(DecodeLayerError::DecompressedCapExceeded {
+                        size: decoded.len(),
+                        max: max_decompressed_bytes,
+                    });
+                }
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Chunk(_)
@@ -264,18 +321,22 @@ fn decode_single_pdu_layers(raw: &Bytes, encs: &[ContentEncoding]) -> Option<Byt
             | ContentEncoding::RaptorQDynamic(_, _)
             | ContentEncoding::LT(_, _, _)
             | ContentEncoding::LTDynamic(_, _) => {
-                return None;
+                return Err(DecodeLayerError::Failed);
             }
         }
     }
-    Some(data)
+    Ok(data)
 }
 
-fn decode_post_h_for_peek(raw: &Bytes, post_encs: &[ContentEncoding]) -> Option<(Header, Bytes)> {
-    if post_encs.is_empty() {
+fn decode_post_h_for_peek(
+    raw: &Bytes,
+    post_encs: &[ContentEncoding],
+    max_decompressed_bytes: usize,
+) -> Option<(Header, Bytes)> {
+    if post_encs.is_empty() || post_encs.iter().any(is_compression_encoding) {
         return None;
     }
-    let data = decode_single_pdu_layers(raw, post_encs)?;
+    let data = decode_single_pdu_layers(raw, post_encs, false, max_decompressed_bytes).ok()?;
     hqfbp_rs::unpack(data).ok()
 }
 
@@ -306,6 +367,7 @@ pub struct RxSessionManager {
     total_buffered_bytes: usize,
     max_concurrent_senders: usize,
     max_in_flight_bytes: usize,
+    max_announced_encodings: usize,
     session_ttl: Duration,
 }
 
@@ -350,8 +412,22 @@ impl RxSessionManager {
             total_buffered_bytes: 0,
             max_concurrent_senders,
             max_in_flight_bytes,
+            max_announced_encodings: DEFAULT_MAX_ANNOUNCED_ENCODINGS,
             session_ttl,
         }
+    }
+
+    /// Configures the maximum number of distinct announced encoding pipelines cached.
+    #[must_use]
+    pub fn with_max_announced_encodings(mut self, max_announced_encodings: usize) -> Self {
+        self.max_announced_encodings = max_announced_encodings;
+        while self.announced_encodings.len() > max_announced_encodings {
+            self.announced_encodings.pop_front();
+        }
+        while self.announcement_pdus.len() > max_announced_encodings {
+            self.announcement_pdus.pop_front();
+        }
+        self
     }
 
     /// Registers peer-specific content encodings for a remote callsign in the underlying deframer.
@@ -361,6 +437,13 @@ impl RxSessionManager {
         encodings: Vec<ContentEncoding>,
     ) {
         let callsign = callsign.into();
+        if has_post_h_compression(&encodings) {
+            warn!(
+                callsign = %callsign,
+                "Ignoring peer encoding pipeline with forbidden post-H compression layer"
+            );
+            return;
+        }
         self.peer_encodings
             .insert(callsign.clone(), encodings.clone());
         self.deframer
@@ -465,10 +548,16 @@ impl RxSessionManager {
         )
     }
 
-    /// Returns the number of cached announced encoding pipelines (`<= 128`).
+    /// Returns the number of cached announced encoding pipelines (`<= max_announced_encodings`).
     #[must_use]
     pub fn announced_encodings_len(&self) -> usize {
         self.announced_encodings.len()
+    }
+
+    /// Returns the configured maximum number of cached announced encoding pipelines.
+    #[must_use]
+    pub const fn max_announced_encodings(&self) -> usize {
+        self.max_announced_encodings
     }
 
     /// Returns the total number of active incomplete reassembly sessions held across
@@ -507,19 +596,21 @@ impl RxSessionManager {
     }
 
     fn record_announcement_pdu(&mut self, sender: Option<String>, pdu: &[u8]) {
-        let raw = Bytes::copy_from_slice(pdu);
-        if let Some(pos) = self
-            .announcement_pdus
-            .iter()
-            .position(|(s, bytes, _)| s == &sender && bytes == &raw)
-        {
-            self.announcement_pdus.remove(pos);
+        if self.max_announced_encodings > 0 {
+            let raw = Bytes::copy_from_slice(pdu);
+            if let Some(pos) = self
+                .announcement_pdus
+                .iter()
+                .position(|(s, bytes, _)| s == &sender && bytes == &raw)
+            {
+                self.announcement_pdus.remove(pos);
+            }
+            while self.announcement_pdus.len() >= self.max_announced_encodings {
+                self.announcement_pdus.pop_front();
+            }
+            self.announcement_pdus
+                .push_back((sender.clone(), raw, Instant::now()));
         }
-        if self.announcement_pdus.len() >= MAX_ANNOUNCED_ENCODINGS {
-            self.announcement_pdus.pop_front();
-        }
-        self.announcement_pdus
-            .push_back((sender.clone(), raw, Instant::now()));
 
         // Verified announcements are processed directly by `Deframer::handle_announcement`
         // without creating a reassembly session in `Deframer::sessions`.
@@ -654,7 +745,12 @@ impl RxSessionManager {
         self.sweep_expired(self.session_ttl)
     }
 
-    fn record_announcement_payload(&mut self, header: &Header, mut verified_payload: Bytes) {
+    fn record_announcement_payload(
+        &mut self,
+        header: &Header,
+        mut verified_payload: Bytes,
+    ) -> Result<()> {
+        let per_sender_cap = self.per_sender_byte_cap();
         if let Some(size) = header.payload_size
             && let Ok(size_usize) = usize::try_from(size)
             && verified_payload.len() > size_usize
@@ -663,35 +759,94 @@ impl RxSessionManager {
         }
 
         if let Some(ce) = &header.content_encoding {
+            if has_post_h_compression(&ce.0) {
+                return Err(Error::InvalidEncoding(
+                    "post-H decompression layers are forbidden".to_string(),
+                ));
+            }
             let pre = pre_h_encodings(&ce.0);
-            if !pre.is_empty()
-                && let Some(decoded) = decode_single_pdu_layers(&verified_payload, pre)
-            {
-                verified_payload = decoded;
+            if !pre.is_empty() {
+                if pre.iter().any(is_compression_encoding)
+                    && let Some(declared_size) = header.file_size
+                    && declared_size > per_sender_cap as u64
+                {
+                    return Err(Error::MemoryCapExceeded {
+                        current: usize::try_from(declared_size).unwrap_or(usize::MAX),
+                        max: per_sender_cap,
+                    });
+                }
+                match decode_single_pdu_layers(&verified_payload, pre, true, per_sender_cap) {
+                    Ok(decoded) => verified_payload = decoded,
+                    Err(DecodeLayerError::DecompressedCapExceeded { size, max }) => {
+                        return Err(Error::MemoryCapExceeded { current: size, max });
+                    }
+                    Err(DecodeLayerError::PostHDecompressionForbidden) => {
+                        return Err(Error::InvalidEncoding(
+                            "post-H decompression layers are forbidden".to_string(),
+                        ));
+                    }
+                    Err(DecodeLayerError::Failed) => {}
+                }
             }
         }
 
         if let Ok((ann_header, _)) = hqfbp_rs::unpack(verified_payload)
             && let Some(ce) = ann_header.content_encoding
-            && !post_h_encodings(&ce.0).is_empty()
         {
-            if let Some(pos) = self
-                .announced_encodings
-                .iter()
-                .position(|(encs, _)| encs == &ce.0)
-            {
-                self.announced_encodings.remove(pos);
+            if has_post_h_compression(&ce.0) {
+                return Err(Error::InvalidEncoding(
+                    "announced post-H decompression layers are forbidden".to_string(),
+                ));
             }
-            if self.announced_encodings.len() >= MAX_ANNOUNCED_ENCODINGS {
-                self.announced_encodings.pop_front();
+            if !post_h_encodings(&ce.0).is_empty() && self.max_announced_encodings > 0 {
+                if let Some(pos) = self
+                    .announced_encodings
+                    .iter()
+                    .position(|(encs, _)| encs == &ce.0)
+                {
+                    self.announced_encodings.remove(pos);
+                }
+                while self.announced_encodings.len() >= self.max_announced_encodings {
+                    self.announced_encodings.pop_front();
+                }
+                self.announced_encodings.push_back((ce.0, Instant::now()));
             }
-            self.announced_encodings.push_back((ce.0, Instant::now()));
         }
+        Ok(())
+    }
+
+    fn validate_data_header(&self, h: &Header) -> Result<()> {
+        if let Some(ce) = &h.content_encoding {
+            if has_post_h_compression(&ce.0) {
+                return Err(Error::InvalidEncoding(
+                    "post-H decompression layers are forbidden".to_string(),
+                ));
+            }
+            let per_sender_cap = self.per_sender_byte_cap();
+            if ce.0.iter().any(is_compression_encoding)
+                && let Some(declared_size) = h.file_size
+                && declared_size > per_sender_cap as u64
+            {
+                return Err(Error::MemoryCapExceeded {
+                    current: usize::try_from(declared_size).unwrap_or(usize::MAX),
+                    max: per_sender_cap,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn peek_pdu_header(&mut self, pdu: &[u8]) -> PeekOutcome {
         let raw = Bytes::copy_from_slice(pdu);
+        let per_sender_cap = self.per_sender_byte_cap();
         if let Ok((h, payload)) = hqfbp_rs::unpack(raw.clone()) {
+            if let Some(ce) = &h.content_encoding
+                && has_post_h_compression(&ce.0)
+            {
+                return PeekOutcome::Rejected(Error::InvalidEncoding(
+                    "post-H decompression layers are forbidden".to_string(),
+                ));
+            }
             if let Some(ce) = &h.content_encoding
                 && is_incomplete_post_h_fragment(&h, payload.len(), post_h_encodings(&ce.0))
             {
@@ -708,16 +863,22 @@ impl RxSessionManager {
                     if post.is_empty() {
                         Some(payload)
                     } else {
-                        decode_post_h_for_peek(&raw, post).map(|(_, clean_payload)| clean_payload)
+                        decode_post_h_for_peek(&raw, post, per_sender_cap)
+                            .map(|(_, clean_payload)| clean_payload)
                     }
                 } else {
                     Some(payload)
                 };
                 if let Some(clean_payload) = verified_payload {
                     let ann_sender = h.src_callsign.clone();
-                    self.record_announcement_payload(&h, clean_payload);
-                    return PeekOutcome::Announcement { sender: ann_sender };
+                    return match self.record_announcement_payload(&h, clean_payload) {
+                        Ok(()) => PeekOutcome::Announcement { sender: ann_sender },
+                        Err(err) => PeekOutcome::Rejected(err),
+                    };
                 }
+            }
+            if let Err(err) = self.validate_data_header(&h) {
+                return PeekOutcome::Rejected(err);
             }
             return header_peek_outcome(h, None);
         }
@@ -741,7 +902,7 @@ impl RxSessionManager {
                 continue;
             }
             tried_posts.push(post);
-            if let Some((h, clean_payload)) = decode_post_h_for_peek(&raw, post) {
+            if let Some((h, clean_payload)) = decode_post_h_for_peek(&raw, post, per_sender_cap) {
                 decoded = Some((h, clean_payload, None));
                 break;
             }
@@ -755,7 +916,8 @@ impl RxSessionManager {
                     continue;
                 }
                 tried_posts.push(post);
-                if let Some((h, clean_payload)) = decode_post_h_for_peek(&raw, post) {
+                if let Some((h, clean_payload)) = decode_post_h_for_peek(&raw, post, per_sender_cap)
+                {
                     if h.src_callsign.as_deref() == Some(peer_callsign.as_str()) {
                         decoded = Some((h, clean_payload, Some(peer_callsign.clone())));
                         break;
@@ -771,10 +933,22 @@ impl RxSessionManager {
         }
 
         if let Some((h, clean_payload, matched_key)) = decoded {
+            if let Some(ce) = &h.content_encoding
+                && has_post_h_compression(&ce.0)
+            {
+                return PeekOutcome::Rejected(Error::InvalidEncoding(
+                    "post-H decompression layers are forbidden".to_string(),
+                ));
+            }
             if h.is_announcement() {
                 let ann_sender = h.src_callsign.clone();
-                self.record_announcement_payload(&h, clean_payload);
-                return PeekOutcome::Announcement { sender: ann_sender };
+                return match self.record_announcement_payload(&h, clean_payload) {
+                    Ok(()) => PeekOutcome::Announcement { sender: ann_sender },
+                    Err(err) => PeekOutcome::Rejected(err),
+                };
+            }
+            if let Err(err) = self.validate_data_header(&h) {
+                return PeekOutcome::Rejected(err);
             }
             return header_peek_outcome(h, matched_key);
         }
@@ -1041,6 +1215,7 @@ impl RxSessionManager {
                     self.record_announcement_pdu(sender, pdu);
                     return Ok(());
                 }
+                PeekOutcome::Rejected(err) => return Err(err),
                 PeekOutcome::Data {
                     sender,
                     msg_id,
@@ -1285,6 +1460,33 @@ impl RxSessionManager {
                         last_mid_by_sender.insert(src.clone(), id);
                     }
 
+                    // Bound decompressed/decoded PDU payload to per_sender_byte_cap.
+                    let per_sender_cap = self.per_sender_byte_cap();
+                    if p.payload.len() > per_sender_cap {
+                        if let Some((orig_sender, unattrib_len)) = pending_unattributed.take() {
+                            let _ = self.take_unattributed_from_sender(&orig_sender, unattrib_len);
+                            self.prune_sender_if_empty(&orig_sender);
+                        }
+                        if let Some(id) = mid {
+                            self.rejected_sessions
+                                .insert((src.clone(), id), Instant::now());
+                            self.reclaim_session(&src, id);
+                            self.prune_sender_if_empty(&src);
+                        }
+                        if from_fallback {
+                            should_reset_fallback = true;
+                            if let Some(ref call) = src {
+                                fallback_extra_callsigns.push(call.clone());
+                            }
+                        }
+                        cap_error = Some(Error::MemoryCapExceeded {
+                            current: p.payload.len(),
+                            max: per_sender_cap,
+                        });
+                        rejected_session = Some((src, mid));
+                        continue;
+                    }
+
                     // If this decoded PDU belongs to an already-completed session, do not
                     // charge `src`; let `Event::Duplicate` (or post-loop cleanup) release
                     // `pending_unattributed`.
@@ -1413,9 +1615,18 @@ impl RxSessionManager {
                             self.total_buffered_bytes.saturating_sub(actual);
                     }
 
-                    if is_rejected {
+                    let per_sender_cap = self.per_sender_byte_cap();
+                    let exceeds_decompressed_cap = me.payload.len() > per_sender_cap;
+                    if exceeds_decompressed_cap && cap_error.is_none() {
+                        cap_error = Some(Error::MemoryCapExceeded {
+                            current: me.payload.len(),
+                            max: per_sender_cap,
+                        });
+                    }
+
+                    if is_rejected || exceeds_decompressed_cap {
                         debug!(
-                            "Dropping completed message {:?} from {:?} because chunk exceeded per-sender cap",
+                            "Dropping completed message {:?} from {:?} because payload/chunk exceeded per-sender cap",
                             mid, src
                         );
                         continue;
@@ -3312,5 +3523,140 @@ mod tests {
             vec![Some("GOODA".to_string()), Some("GOODB".to_string())]
         );
         assert_eq!(mgr_quota.active_deframer_sessions_count(), 2);
+    }
+
+    #[test]
+    fn test_post_h_decompression_rejected_and_announced_encodings_default_cap_16() {
+        let mut mgr = RxSessionManager::new(8, 1024 * 1024, Duration::from_secs(60));
+
+        // 1. Announcing any decompression codec in post-H must be rejected and never cached.
+        for (idx, comp) in [
+            ContentEncoding::Gzip,
+            ContentEncoding::Deflate,
+            ContentEncoding::Brotli,
+            ContentEncoding::Lzma,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let inner_header = Header {
+                message_id: Some(100 + idx as u32),
+                content_encoding: Some(hqfbp_rs::EncodingList(vec![ContentEncoding::H, comp])),
+                ..Default::default()
+            };
+            let inner_cbor = hqfbp_rs::pack(&inner_header, &[]).unwrap();
+            let ann_header = Header {
+                src_callsign: Some("ATTACKER".to_string()),
+                message_id: Some(200 + idx as u32),
+                content_type: Some("application/vnd.hqfbp+cbor".to_string()),
+                ..Default::default()
+            };
+            let ann_pdu = hqfbp_rs::pack(&ann_header, &inner_cbor).unwrap();
+            assert!(
+                mgr.process_pdu(&ann_pdu).is_err(),
+                "post-H decompression announcement must be rejected"
+            );
+            assert_eq!(
+                mgr.announced_encodings_len(),
+                0,
+                "post-H decompression announcement must not be cached"
+            );
+        }
+
+        // 2. Sending 32 distinct valid post-H announcements must be capped at default 16.
+        for i in 1..=32u64 {
+            let inner_header = Header {
+                message_id: Some(1000 + i as u32),
+                content_encoding: Some(hqfbp_rs::EncodingList(vec![
+                    ContentEncoding::H,
+                    ContentEncoding::Crc32,
+                    ContentEncoding::Scrambler(0x20 + i),
+                ])),
+                ..Default::default()
+            };
+            let inner_cbor = hqfbp_rs::pack(&inner_header, &[]).unwrap();
+            let ann_header = Header {
+                src_callsign: Some("F4JXQ".to_string()),
+                message_id: Some(2000 + i as u32),
+                content_type: Some("application/vnd.hqfbp+cbor".to_string()),
+                ..Default::default()
+            };
+            let ann_pdu = hqfbp_rs::pack(&ann_header, &inner_cbor).unwrap();
+            mgr.process_pdu(&ann_pdu).unwrap();
+            assert!(
+                mgr.announced_encodings_len() <= 16,
+                "announced_encodings exceeded default cap 16 (got {}) at announcement {i}",
+                mgr.announced_encodings_len()
+            );
+        }
+        assert_eq!(mgr.announced_encodings_len(), 16);
+
+        // 3. Decompression bomb exceeding per_sender_byte_cap must be rejected immediately.
+        let mut mgr_bomb = RxSessionManager::new(4, 512, Duration::from_secs(60)); // per-sender cap = 256
+        let big_zeros = vec![0u8; 4096];
+        let compressed = hqfbp_rs::codec::gzip_compress(&big_zeros).unwrap();
+        assert!(compressed.len() < 128);
+        let bomb_header = Header {
+            src_callsign: Some("BOMB".to_string()),
+            message_id: Some(1),
+            content_encoding: Some(hqfbp_rs::EncodingList(vec![
+                ContentEncoding::Gzip,
+                ContentEncoding::H,
+            ])),
+            ..Default::default()
+        };
+        let bomb_pdu = hqfbp_rs::pack(&bomb_header, &compressed).unwrap();
+        assert!(bomb_pdu.len() <= mgr_bomb.per_sender_byte_cap());
+        let err = mgr_bomb.process_pdu(&bomb_pdu);
+        assert!(
+            matches!(err, Err(Error::MemoryCapExceeded { .. })),
+            "decompressed payload exceeding per_sender_byte_cap must be rejected, got {err:?}"
+        );
+        assert!(mgr_bomb.drain_completed_messages().is_empty());
+
+        // 4. Direct decode_single_pdu_layers check: post-H decompression forbidden, pre-H bounded.
+        let compressed_bytes = Bytes::from(compressed);
+        assert_eq!(
+            decode_single_pdu_layers(&compressed_bytes, &[ContentEncoding::Gzip], false, 8192),
+            Err(DecodeLayerError::PostHDecompressionForbidden)
+        );
+        assert_eq!(
+            decode_single_pdu_layers(&compressed_bytes, &[ContentEncoding::Gzip], true, 256),
+            Err(DecodeLayerError::DecompressedCapExceeded {
+                size: 4096,
+                max: 256
+            })
+        );
+        assert_eq!(
+            decode_single_pdu_layers(&compressed_bytes, &[ContentEncoding::Gzip], true, 4096)
+                .map(|b| b.len()),
+            Ok(4096)
+        );
+
+        // 5. Configurable max_announced_encodings cap via builder.
+        let mut mgr_custom = RxSessionManager::new(8, 1024 * 1024, Duration::from_secs(60))
+            .with_max_announced_encodings(4);
+        assert_eq!(mgr_custom.max_announced_encodings(), 4);
+        for i in 1..=10u64 {
+            let inner_header = Header {
+                message_id: Some(3000 + i as u32),
+                content_encoding: Some(hqfbp_rs::EncodingList(vec![
+                    ContentEncoding::H,
+                    ContentEncoding::Scrambler(0x40 + i),
+                ])),
+                ..Default::default()
+            };
+            let inner_cbor = hqfbp_rs::pack(&inner_header, &[]).unwrap();
+            let ann_header = Header {
+                src_callsign: Some("F4JXQ".to_string()),
+                message_id: Some(4000 + i as u32),
+                content_type: Some("application/vnd.hqfbp+cbor".to_string()),
+                ..Default::default()
+            };
+            let ann_pdu = hqfbp_rs::pack(&ann_header, &inner_cbor).unwrap();
+            mgr_custom.process_pdu(&ann_pdu).unwrap();
+            assert!(mgr_custom.announced_encodings_len() <= 4);
+        }
+        assert_eq!(mgr_custom.announced_encodings_len(), 4);
     }
 }

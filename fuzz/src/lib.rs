@@ -9,13 +9,12 @@ const FUZZ_MAX_SENDERS: usize = 8;
 const FUZZ_MAX_IN_FLIGHT_BYTES: usize = 64 * 1024;
 const FUZZ_MAX_COMPLETED_MESSAGES: usize = 32;
 const FUZZ_MAX_DEDUP_ENTRIES: usize = 64;
-const MAX_ANNOUNCED_ENCODINGS_BOUND: usize = 128;
 
 fn assert_resource_invariants(session_mgr: &RxSessionManager) {
     assert!(session_mgr.buffered_bytes() <= session_mgr.max_in_flight_bytes());
     assert!(session_mgr.sender_count() <= session_mgr.max_concurrent_senders());
     assert!(session_mgr.completed_messages_len() <= session_mgr.max_completed_messages());
-    assert!(session_mgr.announced_encodings_len() <= MAX_ANNOUNCED_ENCODINGS_BOUND);
+    assert!(session_mgr.announced_encodings_len() <= session_mgr.max_announced_encodings());
     let (completed_sessions, completed_payloads, rejected_sessions) = session_mgr.dedup_counts();
     let max_dedup = session_mgr.max_dedup_entries();
     assert!(completed_sessions <= max_dedup);

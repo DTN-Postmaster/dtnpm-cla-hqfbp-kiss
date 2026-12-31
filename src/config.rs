@@ -59,6 +59,11 @@ const fn default_max_dedup_entries() -> usize {
 }
 
 #[allow(dead_code)]
+const fn default_max_announced_encodings() -> usize {
+    crate::session::DEFAULT_MAX_ANNOUNCED_ENCODINGS
+}
+
+#[allow(dead_code)]
 const fn default_session_ttl() -> Duration {
     Duration::from_secs(60)
 }
@@ -291,6 +296,10 @@ pub struct Config {
     #[cfg_attr(feature = "serde", serde(default = "default_max_dedup_entries"))]
     pub max_dedup_entries: usize,
 
+    /// Maximum distinct announced encoding pipelines cached (default: 16).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_announced_encodings"))]
+    pub max_announced_encodings: usize,
+
     /// Inactivity timeout before purging an uncompleted reassembly session.
     #[cfg_attr(
         feature = "serde",
@@ -340,6 +349,7 @@ impl Default for Config {
             max_in_flight_bytes: default_max_in_flight_bytes(),
             max_completed_messages: default_max_completed_messages(),
             max_dedup_entries: default_max_dedup_entries(),
+            max_announced_encodings: default_max_announced_encodings(),
             session_ttl: default_session_ttl(),
             sweep_interval: default_sweep_interval(),
             grace_period: None,
@@ -411,6 +421,7 @@ mod tests {
             max_in_flight_bytes: default_max_in_flight_bytes(),
             max_completed_messages: default_max_completed_messages(),
             max_dedup_entries: default_max_dedup_entries(),
+            max_announced_encodings: default_max_announced_encodings(),
             session_ttl: default_session_ttl(),
             sweep_interval: default_sweep_interval(),
             grace_period: None,
@@ -423,6 +434,7 @@ mod tests {
         assert_eq!(cfg.max_concurrent_senders, 64);
         assert_eq!(cfg.max_completed_messages, 256);
         assert_eq!(cfg.max_dedup_entries, 1024);
+        assert_eq!(cfg.max_announced_encodings, 16);
         assert_eq!(cfg.session_ttl, Duration::from_secs(60));
         assert_eq!(cfg.max_in_flight_bytes, 16 * 1024 * 1024);
         assert_eq!(
@@ -451,6 +463,7 @@ mod tests {
         let cfg: Config = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.initial_msg_id, 1);
         assert_eq!(cfg.max_in_flight_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.max_announced_encodings, 16);
         assert_eq!(cfg.session_ttl, Duration::from_secs(60));
         assert_eq!(
             cfg.hailing_encodings,
