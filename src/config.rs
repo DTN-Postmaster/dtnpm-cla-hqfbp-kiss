@@ -49,6 +49,16 @@ const fn default_max_in_flight_bytes() -> usize {
 }
 
 #[allow(dead_code)]
+const fn default_max_completed_messages() -> usize {
+    crate::session::DEFAULT_MAX_COMPLETED_MESSAGES
+}
+
+#[allow(dead_code)]
+const fn default_max_dedup_entries() -> usize {
+    crate::session::DEFAULT_MAX_DEDUP_ENTRIES
+}
+
+#[allow(dead_code)]
 const fn default_session_ttl() -> Duration {
     Duration::from_secs(60)
 }
@@ -273,6 +283,14 @@ pub struct Config {
     #[cfg_attr(feature = "serde", serde(default = "default_max_in_flight_bytes"))]
     pub max_in_flight_bytes: usize,
 
+    /// Maximum completed messages buffered awaiting drain before FIFO eviction (default: 256).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_completed_messages"))]
+    pub max_completed_messages: usize,
+
+    /// Maximum entries retained in each TTL deduplication/rejection cache (default: 1024).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_dedup_entries"))]
+    pub max_dedup_entries: usize,
+
     /// Inactivity timeout before purging an uncompleted reassembly session.
     #[cfg_attr(
         feature = "serde",
@@ -320,6 +338,8 @@ impl Default for Config {
             peers: Vec::new(),
             max_concurrent_senders: default_max_senders(),
             max_in_flight_bytes: default_max_in_flight_bytes(),
+            max_completed_messages: default_max_completed_messages(),
+            max_dedup_entries: default_max_dedup_entries(),
             session_ttl: default_session_ttl(),
             sweep_interval: default_sweep_interval(),
             grace_period: None,
@@ -389,6 +409,8 @@ mod tests {
             peers: Vec::new(),
             max_concurrent_senders: default_max_senders(),
             max_in_flight_bytes: default_max_in_flight_bytes(),
+            max_completed_messages: default_max_completed_messages(),
+            max_dedup_entries: default_max_dedup_entries(),
             session_ttl: default_session_ttl(),
             sweep_interval: default_sweep_interval(),
             grace_period: None,
@@ -399,6 +421,8 @@ mod tests {
         assert_eq!(default_msg_id(), 1);
         assert_eq!(default_max_in_flight_bytes(), 16 * 1024 * 1024);
         assert_eq!(cfg.max_concurrent_senders, 64);
+        assert_eq!(cfg.max_completed_messages, 256);
+        assert_eq!(cfg.max_dedup_entries, 1024);
         assert_eq!(cfg.session_ttl, Duration::from_secs(60));
         assert_eq!(cfg.max_in_flight_bytes, 16 * 1024 * 1024);
         assert_eq!(

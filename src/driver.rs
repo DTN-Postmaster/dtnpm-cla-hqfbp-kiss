@@ -273,10 +273,12 @@ impl Driver {
                 return;
             }
             let initial_id = config.initial_msg_id;
-            let mut rx_manager = RxSessionManager::new(
+            let mut rx_manager = RxSessionManager::with_limits(
                 config.max_concurrent_senders,
                 config.max_in_flight_bytes,
                 config.session_ttl,
+                config.max_completed_messages,
+                config.max_dedup_entries,
             );
 
             let mut callsign_to_addr = HashMap::new();

@@ -17,7 +17,9 @@ pub use encoding::{
     ContentEncoding, DefaultEncodingSelector, DynamicEncodingSelector, parse_encodings_from_str,
 };
 pub use error::{Error, Result};
-pub use session::{CompletedMessage, RxSessionManager};
+pub use session::{
+    CompletedMessage, DEFAULT_MAX_COMPLETED_MESSAGES, DEFAULT_MAX_DEDUP_ENTRIES, RxSessionManager,
+};
 
 use dtnpm_core::coordinator::ContactExecutionEndpoint;
 use hardy_bpa::async_trait;

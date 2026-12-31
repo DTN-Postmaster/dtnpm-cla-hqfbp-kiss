@@ -1,11 +1,13 @@
 //! Multi-transmitter receiver state machine and memory-bounded assembly manager.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::string::String;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use bytes::Bytes;
+use dtnpm_core::bounded::BoundedVecDeque;
 use tracing::{debug, warn};
 
 use hqfbp_rs::deframer::{Deframer, Event};
@@ -14,6 +16,111 @@ use hqfbp_rs::{ContentEncoding, Header};
 use crate::error::{Error, Result};
 
 const MAX_ANNOUNCED_ENCODINGS: usize = 128;
+
+/// Default maximum number of completed messages buffered awaiting drain.
+pub const DEFAULT_MAX_COMPLETED_MESSAGES: usize = 256;
+
+/// Default maximum number of entries retained in each TTL deduplication/rejection cache.
+pub const DEFAULT_MAX_DEDUP_ENTRIES: usize = 1024;
+
+struct BoundedTtlCache<K: Eq + Hash + Clone> {
+    entries: HashMap<K, (Instant, u64)>,
+    order: BoundedVecDeque<(K, u64)>,
+    next_seq: u64,
+}
+
+impl<K: Eq + Hash + Clone> BoundedTtlCache<K> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: BoundedVecDeque::new(capacity),
+            next_seq: 0,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.order.capacity()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn compact_order(&mut self) {
+        let cap = self.order.capacity();
+        let mut next = BoundedVecDeque::new(cap);
+        for (k, seq) in self.order.drain(..) {
+            if self
+                .entries
+                .get(&k)
+                .is_some_and(|&(_, cur_seq)| cur_seq == seq)
+            {
+                let _ = next.push_back_or_drop((k, seq));
+            }
+        }
+        self.order = next;
+    }
+
+    fn insert(&mut self, key: K, ts: Instant) {
+        if let Some((existing_ts, _)) = self.entries.get_mut(&key) {
+            *existing_ts = ts;
+            return;
+        }
+        let cap = self.order.capacity();
+        while self.entries.len() >= cap {
+            if let Some((old_k, old_seq)) = self.order.pop_front() {
+                if self
+                    .entries
+                    .get(&old_k)
+                    .is_some_and(|&(_, cur_seq)| cur_seq == old_seq)
+                {
+                    self.entries.remove(&old_k);
+                }
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        if self.order.len() >= cap {
+            self.compact_order();
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(key.clone(), (ts, seq));
+        if let Some((evicted_k, evicted_seq)) = self.order.push_back_evicting_oldest((key, seq))
+            && self
+                .entries
+                .get(&evicted_k)
+                .is_some_and(|&(_, cur_seq)| cur_seq == evicted_seq)
+        {
+            self.entries.remove(&evicted_k);
+        }
+    }
+
+    fn remove(&mut self, key: &K) -> Option<Instant> {
+        self.entries.remove(key).map(|(ts, _)| ts)
+    }
+
+    fn retain(&mut self, mut f: impl FnMut(&K, &mut Instant) -> bool) {
+        self.entries.retain(|k, (ts, _)| f(k, ts));
+        self.compact_order();
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &Instant> {
+        self.entries.values().map(|(ts, _)| ts)
+    }
+}
 
 /// Represents a successfully reassembled bundle extracted from the HQFBP deframer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,10 +293,10 @@ pub struct RxSessionManager {
     announced_encodings: VecDeque<(Vec<ContentEncoding>, Instant)>,
     senders: HashMap<Option<String>, SenderState>,
     lru_senders: VecDeque<Option<String>>,
-    completed_sessions: HashMap<(Option<String>, u32), Instant>,
-    completed_payloads: HashMap<(Option<String>, u64), Instant>,
-    rejected_sessions: HashMap<(Option<String>, u32), Instant>,
-    completed_messages: VecDeque<CompletedMessage>,
+    completed_sessions: BoundedTtlCache<(Option<String>, u32)>,
+    completed_payloads: BoundedTtlCache<(Option<String>, u64)>,
+    rejected_sessions: BoundedTtlCache<(Option<String>, u32)>,
+    completed_messages: BoundedVecDeque<CompletedMessage>,
     total_buffered_bytes: usize,
     max_concurrent_senders: usize,
     max_in_flight_bytes: usize,
@@ -204,16 +311,35 @@ impl RxSessionManager {
         max_in_flight_bytes: usize,
         session_ttl: Duration,
     ) -> Self {
+        Self::with_limits(
+            max_concurrent_senders,
+            max_in_flight_bytes,
+            session_ttl,
+            DEFAULT_MAX_COMPLETED_MESSAGES,
+            DEFAULT_MAX_DEDUP_ENTRIES,
+        )
+    }
+
+    /// Creates a new receiver session manager with explicit caps on completed message buffering
+    /// and TTL deduplication/rejection cache cardinality.
+    #[must_use]
+    pub fn with_limits(
+        max_concurrent_senders: usize,
+        max_in_flight_bytes: usize,
+        session_ttl: Duration,
+        max_completed_messages: usize,
+        max_dedup_entries: usize,
+    ) -> Self {
         Self {
             deframer: Deframer::new(),
             peer_encodings: HashMap::new(),
             announced_encodings: VecDeque::new(),
             senders: HashMap::new(),
             lru_senders: VecDeque::new(),
-            completed_sessions: HashMap::new(),
-            completed_payloads: HashMap::new(),
-            rejected_sessions: HashMap::new(),
-            completed_messages: VecDeque::new(),
+            completed_sessions: BoundedTtlCache::new(max_dedup_entries),
+            completed_payloads: BoundedTtlCache::new(max_dedup_entries),
+            rejected_sessions: BoundedTtlCache::new(max_dedup_entries),
+            completed_messages: BoundedVecDeque::new(max_completed_messages),
             total_buffered_bytes: 0,
             max_concurrent_senders,
             max_in_flight_bytes,
@@ -267,6 +393,52 @@ impl RxSessionManager {
     #[must_use]
     pub fn sender_count(&self) -> usize {
         self.senders.len()
+    }
+
+    /// Returns the configured maximum number of concurrent tracked senders.
+    #[must_use]
+    pub const fn max_concurrent_senders(&self) -> usize {
+        self.max_concurrent_senders
+    }
+
+    /// Returns the configured global in-flight buffer memory cap in bytes.
+    #[must_use]
+    pub const fn max_in_flight_bytes(&self) -> usize {
+        self.max_in_flight_bytes
+    }
+
+    /// Returns the number of completed messages currently buffered awaiting drain.
+    #[must_use]
+    pub fn completed_messages_len(&self) -> usize {
+        self.completed_messages.len()
+    }
+
+    /// Returns the hard upper bound on buffered completed messages.
+    #[must_use]
+    pub fn max_completed_messages(&self) -> usize {
+        self.completed_messages.capacity()
+    }
+
+    /// Returns the hard upper bound on each TTL deduplication/rejection cache.
+    #[must_use]
+    pub fn max_dedup_entries(&self) -> usize {
+        self.completed_sessions.capacity()
+    }
+
+    /// Returns `(completed_sessions, completed_payloads, rejected_sessions)` entry counts.
+    #[must_use]
+    pub fn dedup_counts(&self) -> (usize, usize, usize) {
+        (
+            self.completed_sessions.len(),
+            self.completed_payloads.len(),
+            self.rejected_sessions.len(),
+        )
+    }
+
+    /// Returns the number of cached announced encoding pipelines (`<= 128`).
+    #[must_use]
+    pub fn announced_encodings_len(&self) -> usize {
+        self.announced_encodings.len()
     }
 
     #[cfg(test)]
@@ -973,12 +1145,21 @@ impl RxSessionManager {
                     }
                     self.completed_payloads.insert(dup_key, completion_time);
 
-                    self.completed_messages.push_back(CompletedMessage {
-                        src_callsign: src,
-                        dst_callsign: dst,
-                        message_id: mid,
-                        payload: me.payload,
-                    });
+                    if self
+                        .completed_messages
+                        .push_back_evicting_oldest(CompletedMessage {
+                            src_callsign: src,
+                            dst_callsign: dst,
+                            message_id: mid,
+                            payload: me.payload,
+                        })
+                        .is_some()
+                    {
+                        warn!(
+                            cap = self.completed_messages.capacity(),
+                            "Completed HQFBP message queue full; evicted oldest undrained message"
+                        );
+                    }
                 }
                 Event::SessionExpired(se) => {
                     // Sessions returned by `Deframer::cleanup_expired` are already reclaimed
@@ -2637,5 +2818,45 @@ mod tests {
         );
         assert_accounting_invariants(&mgr_cap);
         Ok(())
+    }
+
+    #[test]
+    fn test_bounded_completed_messages_and_dedup_caches() {
+        let mut mgr = RxSessionManager::with_limits(
+            10,
+            1024 * 1024,
+            Duration::from_secs(60),
+            3, // max_completed_messages
+            4, // max_dedup_entries
+        );
+        assert_eq!(mgr.max_completed_messages(), 3);
+        assert_eq!(mgr.max_dedup_entries(), 4);
+
+        for i in 1..=10u32 {
+            let mut pdu_gen = PDUGenerator::new(
+                Some(format!("STA{i}")),
+                None,
+                Some(vec![ContentEncoding::H, ContentEncoding::Crc32]),
+                None,
+                i,
+            );
+            let payload = format!("unique payload number {i}");
+            for pdu in pdu_gen.generate(payload.as_bytes(), None).unwrap() {
+                mgr.process_pdu(&pdu).unwrap();
+            }
+            assert!(mgr.completed_messages_len() <= 3);
+            let (cs, cp, rs) = mgr.dedup_counts();
+            assert!(cs <= 4);
+            assert!(cp <= 4);
+            assert!(rs <= 4);
+        }
+
+        let drained = mgr.drain_completed_messages();
+        assert_eq!(drained.len(), 3);
+        // FIFO eviction preserves the 3 most recent undrained messages (8, 9, 10)
+        assert_eq!(drained[0].payload.as_ref(), b"unique payload number 8");
+        assert_eq!(drained[1].payload.as_ref(), b"unique payload number 9");
+        assert_eq!(drained[2].payload.as_ref(), b"unique payload number 10");
+        assert_eq!(mgr.completed_messages_len(), 0);
     }
 }
