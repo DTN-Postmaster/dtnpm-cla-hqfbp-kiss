@@ -49,6 +49,21 @@ const fn default_max_in_flight_bytes() -> usize {
 }
 
 #[allow(dead_code)]
+const fn default_max_completed_messages() -> usize {
+    crate::session::DEFAULT_MAX_COMPLETED_MESSAGES
+}
+
+#[allow(dead_code)]
+const fn default_max_dedup_entries() -> usize {
+    crate::session::DEFAULT_MAX_DEDUP_ENTRIES
+}
+
+#[allow(dead_code)]
+const fn default_max_announced_encodings() -> usize {
+    crate::session::DEFAULT_MAX_ANNOUNCED_ENCODINGS
+}
+
+#[allow(dead_code)]
 const fn default_session_ttl() -> Duration {
     Duration::from_secs(60)
 }
@@ -234,6 +249,14 @@ pub struct Config {
     #[cfg_attr(feature = "serde", serde(default))]
     pub require_callsign: bool,
 
+    /// Allow inbound UDP packets from unknown or non-loopback peers (default: `false`).
+    ///
+    /// When `false`, configured peer `address` entries strictly filter inbound UDP source
+    /// addresses and require `src_callsign` consistency, and unknown non-loopback UDP peers
+    /// are rejected.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub allow_unauthenticated_udp: bool,
+
     /// Underlying physical or network link transport.
     pub transport: TransportMode,
 
@@ -273,6 +296,18 @@ pub struct Config {
     #[cfg_attr(feature = "serde", serde(default = "default_max_in_flight_bytes"))]
     pub max_in_flight_bytes: usize,
 
+    /// Maximum completed messages buffered awaiting drain before FIFO eviction (default: 256).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_completed_messages"))]
+    pub max_completed_messages: usize,
+
+    /// Maximum entries retained in each TTL deduplication/rejection cache (default: 1024).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_dedup_entries"))]
+    pub max_dedup_entries: usize,
+
+    /// Maximum distinct announced encoding pipelines cached (default: 16).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_announced_encodings"))]
+    pub max_announced_encodings: usize,
+
     /// Inactivity timeout before purging an uncompleted reassembly session.
     #[cfg_attr(
         feature = "serde",
@@ -310,6 +345,7 @@ impl Default for Config {
         Self {
             callsign: None,
             require_callsign: false,
+            allow_unauthenticated_udp: false,
             transport: TransportMode::Udp {
                 bind_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 10042)),
                 peer_addr: None,
@@ -320,6 +356,9 @@ impl Default for Config {
             peers: Vec::new(),
             max_concurrent_senders: default_max_senders(),
             max_in_flight_bytes: default_max_in_flight_bytes(),
+            max_completed_messages: default_max_completed_messages(),
+            max_dedup_entries: default_max_dedup_entries(),
+            max_announced_encodings: default_max_announced_encodings(),
             session_ttl: default_session_ttl(),
             sweep_interval: default_sweep_interval(),
             grace_period: None,
@@ -382,6 +421,7 @@ mod tests {
         let cfg = Config {
             callsign: Some("F4JXQ".to_string()),
             require_callsign: false,
+            allow_unauthenticated_udp: false,
             transport,
             hailing_encodings: default_hailing_encodings(),
             default_bundle_encodings: default_bundle_encodings(),
@@ -389,6 +429,9 @@ mod tests {
             peers: Vec::new(),
             max_concurrent_senders: default_max_senders(),
             max_in_flight_bytes: default_max_in_flight_bytes(),
+            max_completed_messages: default_max_completed_messages(),
+            max_dedup_entries: default_max_dedup_entries(),
+            max_announced_encodings: default_max_announced_encodings(),
             session_ttl: default_session_ttl(),
             sweep_interval: default_sweep_interval(),
             grace_period: None,
@@ -399,6 +442,10 @@ mod tests {
         assert_eq!(default_msg_id(), 1);
         assert_eq!(default_max_in_flight_bytes(), 16 * 1024 * 1024);
         assert_eq!(cfg.max_concurrent_senders, 64);
+        assert_eq!(cfg.max_completed_messages, 256);
+        assert_eq!(cfg.max_dedup_entries, 1024);
+        assert_eq!(cfg.max_announced_encodings, 16);
+        assert!(!cfg.allow_unauthenticated_udp);
         assert_eq!(cfg.session_ttl, Duration::from_secs(60));
         assert_eq!(cfg.max_in_flight_bytes, 16 * 1024 * 1024);
         assert_eq!(
@@ -427,6 +474,8 @@ mod tests {
         let cfg: Config = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.initial_msg_id, 1);
         assert_eq!(cfg.max_in_flight_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.max_announced_encodings, 16);
+        assert!(!cfg.allow_unauthenticated_udp);
         assert_eq!(cfg.session_ttl, Duration::from_secs(60));
         assert_eq!(
             cfg.hailing_encodings,

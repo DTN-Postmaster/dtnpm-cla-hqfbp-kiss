@@ -14,10 +14,14 @@ pub use address::{
 pub use cla::HqfbpCla;
 pub use config::{Config, PeerConfig, TransportMode, is_unidentified_callsign};
 pub use encoding::{
-    ContentEncoding, DefaultEncodingSelector, DynamicEncodingSelector, parse_encodings_from_str,
+    ContentEncoding, DefaultEncodingSelector, DynamicEncodingSelector, has_post_h_compression,
+    is_compression_encoding, parse_encodings_from_str,
 };
 pub use error::{Error, Result};
-pub use session::{CompletedMessage, RxSessionManager};
+pub use session::{
+    CompletedMessage, DEFAULT_MAX_ANNOUNCED_ENCODINGS, DEFAULT_MAX_COMPLETED_MESSAGES,
+    DEFAULT_MAX_DEDUP_ENTRIES, RxSessionManager,
+};
 
 use dtnpm_core::coordinator::ContactExecutionEndpoint;
 use hardy_bpa::async_trait;

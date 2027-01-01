@@ -273,11 +273,14 @@ impl Driver {
                 return;
             }
             let initial_id = config.initial_msg_id;
-            let mut rx_manager = RxSessionManager::new(
+            let mut rx_manager = RxSessionManager::with_limits(
                 config.max_concurrent_senders,
                 config.max_in_flight_bytes,
                 config.session_ttl,
-            );
+                config.max_completed_messages,
+                config.max_dedup_entries,
+            )
+            .with_max_announced_encodings(config.max_announced_encodings);
 
             let mut callsign_to_addr = HashMap::new();
             let mut addr_to_callsign = HashMap::new();
@@ -1047,11 +1050,57 @@ impl Driver {
         Ok(ForwardBundleResult::Sent)
     }
 
-    async fn handle_incoming_packet(&mut self, packet: &[u8], _from: Option<SocketAddr>) {
+    async fn handle_incoming_packet(&mut self, packet: &[u8], from: Option<SocketAddr>) {
         if self.is_dormant() {
             debug!("HQFBP driver paused/dormant; dropping incoming packet");
             return;
         }
+
+        let udp_expected_callsign: Option<String> = if let TransportMode::Udp {
+            peer_addr, ..
+        } = self.config.transport
+        {
+            match from {
+                Some(src_addr) => {
+                    if !self.addr_to_callsign.is_empty() {
+                        if let Some(expected) = self.addr_to_callsign.get(&src_addr) {
+                            Some(expected.clone())
+                        } else if self.config.allow_unauthenticated_udp {
+                            None
+                        } else {
+                            warn!(
+                                from = %src_addr,
+                                "Dropping inbound HQFBP UDP datagram from unconfigured peer address (set allow_unauthenticated_udp or --allow-unauthenticated-udp to permit unknown peers)"
+                            );
+                            return;
+                        }
+                    } else if !self.config.allow_unauthenticated_udp
+                        && !src_addr.ip().is_loopback()
+                        && peer_addr != Some(src_addr)
+                    {
+                        warn!(
+                            from = %src_addr,
+                            "Dropping inbound HQFBP UDP datagram from non-loopback unknown peer (configure peer address or pass --allow-unauthenticated-udp)"
+                        );
+                        return;
+                    } else {
+                        None
+                    }
+                }
+                None if !self.addr_to_callsign.is_empty()
+                    && !self.config.allow_unauthenticated_udp =>
+                {
+                    warn!(
+                        "Dropping inbound HQFBP UDP datagram with missing source address while peer address filtering is active"
+                    );
+                    return;
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
         // If the packet is a KISS frame (starts with FEND 0xC0), unwrap it
         let pdu_data = if packet.first().copied() == Some(FEND) {
             let mut decoder = KissDecoder::new();
@@ -1070,6 +1119,21 @@ impl Driver {
             packet.to_vec()
         };
 
+        if let Some(ref expected) = udp_expected_callsign
+            && !self.config.allow_unauthenticated_udp
+            && let Ok((h, _)) = hqfbp_rs::unpack(Bytes::copy_from_slice(&pdu_data))
+            && let Some(ref claimed) = h.src_callsign
+            && !claimed.eq_ignore_ascii_case(expected)
+        {
+            warn!(
+                from = ?from,
+                expected = %expected,
+                claimed = %claimed,
+                "Dropping inbound HQFBP UDP PDU with mismatched src_callsign"
+            );
+            return;
+        }
+
         if let Err(e) = self.rx_manager.process_pdu(&pdu_data) {
             warn!("HQFBP drop incoming PDU: {e}");
             return;
@@ -1077,6 +1141,21 @@ impl Driver {
 
         let completed = self.rx_manager.drain_completed_messages();
         for msg in completed {
+            if let Some(ref expected) = udp_expected_callsign
+                && !self.config.allow_unauthenticated_udp
+                && !msg
+                    .src_callsign
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(expected))
+            {
+                warn!(
+                    from = ?from,
+                    expected = %expected,
+                    claimed = ?msg.src_callsign,
+                    "Dropping reassembled HQFBP UDP bundle with missing or mismatched src_callsign"
+                );
+                continue;
+            }
             debug!(
                 "Reassembled HQFBP bundle ({} bytes) from sender {:?}",
                 msg.payload.len(),
@@ -2040,5 +2119,171 @@ mod tests {
 
         cmd_tx.send(DriverCommand::Shutdown).await.unwrap();
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_udp_rejects_spoofed_source_addr_and_mismatched_callsign_by_default() {
+        struct CountingSink(Arc<std::sync::atomic::AtomicUsize>);
+        #[hardy_bpa::async_trait]
+        impl Sink for CountingSink {
+            async fn unregister(&self) {}
+            async fn dispatch(
+                &self,
+                _peer_node: Option<&NodeId>,
+                _peer_addr: Option<&hardy_bpa::cla::ClaAddress>,
+                _stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
+            ) -> hardy_bpa::cla::Result<Acceptance> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Acceptance::Accepted)
+            }
+            async fn add_peer(
+                &self,
+                _cla_addr: hardy_bpa::cla::ClaAddress,
+                _node_ids: &[NodeId],
+            ) -> hardy_bpa::cla::Result<bool> {
+                Ok(true)
+            }
+            async fn remove_peer(
+                &self,
+                _cla_addr: &hardy_bpa::cla::ClaAddress,
+            ) -> hardy_bpa::cla::Result<bool> {
+                Ok(true)
+            }
+            async fn transfer_outcome(
+                &self,
+                _bundle_id: &Id,
+                _outcome: hardy_bpa::cla::TransferOutcome,
+            ) -> hardy_bpa::cla::Result<()> {
+                Ok(())
+            }
+        }
+
+        let p1: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let p2: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+        let dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (tel_tx, _) = watch::channel(HqfbpDriverSnapshot::default());
+        let cfg = Config {
+            callsign: Some("STATA".to_string()),
+            transport: TransportMode::Udp {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                peer_addr: None,
+            },
+            ..Default::default()
+        };
+        let mut callsign_to_addr = HashMap::new();
+        let mut addr_to_callsign = HashMap::new();
+        callsign_to_addr.insert("F4AAA".to_string(), p1);
+        addr_to_callsign.insert(p1, "F4AAA".to_string());
+
+        let mut driver = Driver {
+            config: cfg,
+            sink: Arc::new(CountingSink(dispatches.clone())),
+            cmd_rx,
+            abort_notify: Arc::new(tokio::sync::Notify::new()),
+            abort_flag: Arc::new(AtomicBool::new(false)),
+            paused_atomic: Arc::new(AtomicBool::new(false)),
+            active_contact_count: Arc::new(AtomicUsize::new(0)),
+            local_addr: Arc::new(std::sync::RwLock::new(SocketAddr::from((
+                [127, 0, 0, 1],
+                0,
+            )))),
+            telemetry_tx: tel_tx,
+            rx_manager: RxSessionManager::new(16, 1024 * 1024, Duration::from_secs(60)),
+            next_msg_id: 1,
+            callsign_to_addr,
+            addr_to_callsign,
+            callsign_to_node: HashMap::new(),
+            paused: false,
+            contact_gated: false,
+            active_contacts: HashMap::new(),
+        };
+
+        // 1. Spoofed source port p2 claiming F4AAA must be rejected by default
+        let mut spoof_gen = PDUGenerator::new(
+            Some("F4AAA".to_string()),
+            None,
+            Some(vec![ContentEncoding::H, ContentEncoding::Crc32]),
+            None,
+            1,
+        );
+        let spoof_pdus = spoof_gen.generate(b"spoofed from p2", None).unwrap();
+        for pdu in &spoof_pdus {
+            driver.handle_incoming_packet(pdu, Some(p2)).await;
+        }
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "UDP datagram from unconfigured source p2 claiming F4AAA must be rejected"
+        );
+
+        // 2. Registered source p1 claiming mismatched callsign F4BBB must be rejected
+        let mut mismatch_gen = PDUGenerator::new(
+            Some("F4BBB".to_string()),
+            None,
+            Some(vec![ContentEncoding::H, ContentEncoding::Crc32]),
+            None,
+            2,
+        );
+        let mismatch_pdus = mismatch_gen.generate(b"mismatched callsign", None).unwrap();
+        for pdu in &mismatch_pdus {
+            driver.handle_incoming_packet(pdu, Some(p1)).await;
+        }
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "UDP datagram from p1 claiming mismatched callsign F4BBB must be rejected"
+        );
+
+        // 3. Legitimate source p1 claiming F4AAA must be accepted
+        let mut legit_gen = PDUGenerator::new(
+            Some("F4AAA".to_string()),
+            None,
+            Some(vec![ContentEncoding::H, ContentEncoding::Crc32]),
+            None,
+            3,
+        );
+        let legit_pdus = legit_gen.generate(b"legitimate from p1", None).unwrap();
+        for pdu in &legit_pdus {
+            driver.handle_incoming_packet(pdu, Some(p1)).await;
+        }
+        assert_eq!(dispatches.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 4. When no address-bound peers exist, non-loopback unknown UDP sources are rejected by default
+        driver.addr_to_callsign.clear();
+        driver.callsign_to_addr.clear();
+        let remote_ip: SocketAddr = "192.0.2.10:10042".parse().unwrap();
+        let mut remote_gen = PDUGenerator::new(
+            Some("F4REM".to_string()),
+            None,
+            Some(vec![ContentEncoding::H, ContentEncoding::Crc32]),
+            None,
+            4,
+        );
+        let remote_pdus = remote_gen.generate(b"remote unknown udp", None).unwrap();
+        for pdu in &remote_pdus {
+            driver.handle_incoming_packet(pdu, Some(remote_ip)).await;
+        }
+        assert_eq!(
+            dispatches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "non-loopback unknown UDP peer must be rejected when allow_unauthenticated_udp=false"
+        );
+
+        // 5. Explicit opt-in allow_unauthenticated_udp=true permits unknown/non-loopback UDP peers
+        driver.config.allow_unauthenticated_udp = true;
+        let mut optin_gen = PDUGenerator::new(
+            Some("F4REM".to_string()),
+            None,
+            Some(vec![ContentEncoding::H, ContentEncoding::Crc32]),
+            None,
+            5,
+        );
+        let optin_pdus = optin_gen.generate(b"opt-in remote udp", None).unwrap();
+        for pdu in &optin_pdus {
+            driver.handle_incoming_packet(pdu, Some(remote_ip)).await;
+        }
+        assert_eq!(dispatches.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

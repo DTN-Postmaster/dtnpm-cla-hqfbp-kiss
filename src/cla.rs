@@ -91,6 +91,15 @@ impl HqfbpCla {
         self.contact_gated.store(gated, Ordering::Release);
     }
 
+    /// Enables or disables accepting inbound UDP datagrams from unconfigured or non-loopback peers.
+    ///
+    /// Disabled by default (`false`) to prevent UDP source spoofing and callsign impersonation.
+    #[must_use]
+    pub fn with_allow_unauthenticated_udp(mut self, allow: bool) -> Self {
+        self.config.allow_unauthenticated_udp = allow;
+        self
+    }
+
     /// Returns the local bound socket address once registered.
     pub async fn local_addr(&self) -> Result<SocketAddr> {
         let inner_guard = self.inner.read().await;
@@ -457,6 +466,16 @@ impl Cla for HqfbpCla {
         max_bundle_size: Option<NonZeroU64>,
     ) {
         info!("Registering HQFBP CLA with BPA");
+        if self.config.allow_unauthenticated_udp
+            && matches!(
+                self.config.transport,
+                crate::config::TransportMode::Udp { .. }
+            )
+        {
+            tracing::warn!(
+                "HQFBP UDP CLA running with allow_unauthenticated_udp=true; inbound packets from unknown/non-loopback peers will be accepted"
+            );
+        }
         let sink: Arc<dyn Sink> = sink.into();
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (addr_tx, addr_rx) = oneshot::channel();

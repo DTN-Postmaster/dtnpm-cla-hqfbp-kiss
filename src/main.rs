@@ -4,7 +4,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::Parser;
 use dtnpm_cla_hqfbp_kiss::{Config, HqfbpCla};
-use dtnpm_core::{BpaClient, GrpcBpaClient, resolve_grpc_port};
+use dtnpm_core::secure_fs::{DEFAULT_MAX_TOKEN_FILE_BYTES, resolve_cli_token};
+use dtnpm_core::{BpaClient, ExposeSecret, GrpcBpaClient, SecretString, resolve_grpc_port};
 use hardy_bpa::bpa::BpaRegistration;
 use tracing::info;
 
@@ -28,7 +29,7 @@ struct Args {
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN", conflicts_with = "token_file")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN_FILE", conflicts_with = "token")]
@@ -45,6 +46,10 @@ struct Args {
     /// Explicitly allow unidentified RF operation (missing callsign or N0CALL) for lab/receive-only use
     #[arg(long, conflicts_with = "require_callsign")]
     allow_unidentified_rf: bool,
+
+    /// Allow inbound UDP datagrams from unknown or non-loopback peers (unsafe on untrusted networks)
+    #[arg(long, env = "DTN_HQFBP_ALLOW_UNAUTHENTICATED_UDP")]
+    allow_unauthenticated_udp: bool,
 }
 
 fn load_config(path: Option<&Path>) -> anyhow::Result<Config> {
@@ -59,17 +64,11 @@ fn load_config(path: Option<&Path>) -> anyhow::Result<Config> {
     }
 }
 
-fn resolve_token(token: Option<&str>, token_file: Option<&Path>) -> anyhow::Result<Option<String>> {
-    if let Some(path) = token_file {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read token file {}", path.display()))?;
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            anyhow::bail!("Token file {} is empty", path.display());
-        }
-        return Ok(Some(trimmed));
-    }
-    Ok(token.map(str::to_owned))
+fn resolve_token(
+    token: Option<SecretString>,
+    token_file: Option<&Path>,
+) -> anyhow::Result<Option<SecretString>> {
+    resolve_cli_token(token, token_file, DEFAULT_MAX_TOKEN_FILE_BYTES)
 }
 
 fn apply_cli_overrides(cfg: &mut Config, args: &Args) -> anyhow::Result<()> {
@@ -77,6 +76,9 @@ fn apply_cli_overrides(cfg: &mut Config, args: &Args) -> anyhow::Result<()> {
         cfg.require_callsign = true;
     } else if args.allow_unidentified_rf {
         cfg.require_callsign = false;
+    }
+    if args.allow_unauthenticated_udp {
+        cfg.allow_unauthenticated_udp = true;
     }
     cfg.validate_callsign().map_err(Into::into)
 }
@@ -90,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let mut cfg = load_config(args.config.as_deref())?;
     apply_cli_overrides(&mut cfg, &args)?;
-    let auth_token = resolve_token(args.token.as_deref(), args.token_file.as_deref())?;
+    let auth_token = resolve_token(args.token.clone(), args.token_file.as_deref())?;
     let grpc_addr = args
         .bpa_grpc
         .clone()
@@ -99,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
     info!(name = %args.name, grpc = %grpc_addr, "Starting dtnpm-cla-hqfbp-kiss");
     let client = Arc::new(GrpcBpaClient::with_auth(
         &grpc_addr,
-        auth_token.as_deref(),
+        auth_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     ));
     let cla = Arc::new(HqfbpCla::new(cfg));
@@ -143,7 +145,10 @@ mod tests {
             writeln!(f, "  secret-bearer-token  ").unwrap();
         }
         assert_eq!(
-            resolve_token(None, Some(&tok_path)).unwrap().as_deref(),
+            resolve_token(None, Some(&tok_path))
+                .unwrap()
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
             Some("secret-bearer-token")
         );
 
@@ -151,18 +156,45 @@ mod tests {
         std::fs::write(&empty_path, "   \n").unwrap();
         assert!(resolve_token(None, Some(&empty_path)).is_err());
 
+        let oversized_path = dir.join("oversized.txt");
+        std::fs::write(
+            &oversized_path,
+            "x".repeat(usize::try_from(DEFAULT_MAX_TOKEN_FILE_BYTES).unwrap() + 1),
+        )
+        .unwrap();
+        assert!(resolve_token(None, Some(&oversized_path)).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("token.link");
+            std::os::unix::fs::symlink(&tok_path, &link_path).unwrap();
+            assert!(resolve_token(None, Some(&link_path)).is_err());
+        }
+
         assert_eq!(
-            resolve_token(Some("inline"), None).unwrap().as_deref(),
+            resolve_token(Some(SecretString::from("inline")), None)
+                .unwrap()
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
             Some("inline")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_cli_callsign_flags_and_token_file_parsing() {
+    fn test_cli_callsign_flags_and_token_redaction() {
         let args = Args::try_parse_from(["dtnpm-cla-hqfbp-kiss", "--require-callsign"]).unwrap();
         let mut cfg = Config::default();
         assert!(apply_cli_overrides(&mut cfg, &args).is_err());
+
+        let args_tok = Args::try_parse_from([
+            "dtnpm-cla-hqfbp-kiss",
+            "--token",
+            "super-secret-hqfbp-token",
+        ])
+        .unwrap();
+        let dbg_args = format!("{args_tok:?}");
+        assert!(!dbg_args.contains("super-secret-hqfbp-token"));
 
         let args_allow =
             Args::try_parse_from(["dtnpm-cla-hqfbp-kiss", "--allow-unidentified-rf"]).unwrap();
@@ -172,6 +204,13 @@ mod tests {
         };
         assert!(apply_cli_overrides(&mut cfg_strict, &args_allow).is_ok());
         assert!(!cfg_strict.require_callsign);
+        assert!(!cfg_strict.allow_unauthenticated_udp);
+
+        let args_udp =
+            Args::try_parse_from(["dtnpm-cla-hqfbp-kiss", "--allow-unauthenticated-udp"]).unwrap();
+        let mut cfg_udp = Config::default();
+        assert!(apply_cli_overrides(&mut cfg_udp, &args_udp).is_ok());
+        assert!(cfg_udp.allow_unauthenticated_udp);
 
         // Mutually exclusive flags must fail cleanly
         assert!(

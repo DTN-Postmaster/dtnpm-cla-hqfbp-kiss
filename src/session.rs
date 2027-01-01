@@ -1,19 +1,128 @@
 //! Multi-transmitter receiver state machine and memory-bounded assembly manager.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::string::String;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use bytes::Bytes;
+use dtnpm_core::bounded::BoundedVecDeque;
 use tracing::{debug, warn};
 
 use hqfbp_rs::deframer::{Deframer, Event};
 use hqfbp_rs::{ContentEncoding, Header};
 
+use crate::encoding::{has_post_h_compression, is_compression_encoding};
 use crate::error::{Error, Result};
 
-const MAX_ANNOUNCED_ENCODINGS: usize = 128;
+/// Default maximum number of distinct announced encoding pipelines cached.
+pub const DEFAULT_MAX_ANNOUNCED_ENCODINGS: usize = 16;
+
+/// Default maximum number of completed messages buffered awaiting drain.
+pub const DEFAULT_MAX_COMPLETED_MESSAGES: usize = 256;
+
+/// Default maximum number of entries retained in each TTL deduplication/rejection cache.
+pub const DEFAULT_MAX_DEDUP_ENTRIES: usize = 1024;
+
+struct BoundedTtlCache<K: Eq + Hash + Clone> {
+    entries: HashMap<K, (Instant, u64)>,
+    order: BoundedVecDeque<(K, u64)>,
+    next_seq: u64,
+}
+
+impl<K: Eq + Hash + Clone> BoundedTtlCache<K> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: BoundedVecDeque::new(capacity),
+            next_seq: 0,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.order.capacity()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn compact_order(&mut self) {
+        let cap = self.order.capacity();
+        let mut next = BoundedVecDeque::new(cap);
+        for (k, seq) in self.order.drain(..) {
+            if self
+                .entries
+                .get(&k)
+                .is_some_and(|&(_, cur_seq)| cur_seq == seq)
+            {
+                let _ = next.push_back_or_drop((k, seq));
+            }
+        }
+        self.order = next;
+    }
+
+    fn insert(&mut self, key: K, ts: Instant) {
+        if let Some((existing_ts, _)) = self.entries.get_mut(&key) {
+            *existing_ts = ts;
+            return;
+        }
+        let cap = self.order.capacity();
+        while self.entries.len() >= cap {
+            if let Some((old_k, old_seq)) = self.order.pop_front() {
+                if self
+                    .entries
+                    .get(&old_k)
+                    .is_some_and(|&(_, cur_seq)| cur_seq == old_seq)
+                {
+                    self.entries.remove(&old_k);
+                }
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        if self.order.len() >= cap {
+            self.compact_order();
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(key.clone(), (ts, seq));
+        if let Some((evicted_k, evicted_seq)) = self.order.push_back_evicting_oldest((key, seq))
+            && self
+                .entries
+                .get(&evicted_k)
+                .is_some_and(|&(_, cur_seq)| cur_seq == evicted_seq)
+        {
+            self.entries.remove(&evicted_k);
+        }
+    }
+
+    fn remove(&mut self, key: &K) -> Option<Instant> {
+        self.entries.remove(key).map(|(ts, _)| ts)
+    }
+
+    fn retain(&mut self, mut f: impl FnMut(&K, &mut Instant) -> bool) {
+        self.entries.retain(|k, (ts, _)| f(k, ts));
+        self.compact_order();
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &Instant> {
+        self.entries.values().map(|(ts, _)| ts)
+    }
+}
 
 /// Represents a successfully reassembled bundle extracted from the HQFBP deframer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,13 +137,14 @@ pub struct CompletedMessage {
     pub payload: Bytes,
 }
 
-#[derive(Debug)]
 struct SenderState {
     last_active: Instant,
     buffered_bytes: usize,
     active_message_ids: HashSet<u32>,
+    fallback_message_ids: HashSet<u32>,
     session_bytes: HashMap<u32, usize>,
     chunk_bytes: HashMap<(u32, u32), usize>,
+    deframer: Option<Deframer>,
 }
 
 #[derive(Debug)]
@@ -48,12 +158,16 @@ struct AttributedPdu {
 
 #[derive(Debug)]
 enum PeekOutcome {
-    Announcement,
+    Announcement {
+        sender: Option<String>,
+    },
     Data {
         sender: Option<String>,
         msg_id: Option<u32>,
         chunk_id: Option<u32>,
+        matched_peer_encoding: Option<String>,
     },
+    Rejected(Error),
 }
 
 fn hash_payload(data: &[u8]) -> u64 {
@@ -94,7 +208,19 @@ fn is_incomplete_post_h_fragment(
     false
 }
 
-fn decode_single_pdu_layers(raw: &Bytes, encs: &[ContentEncoding]) -> Option<Bytes> {
+#[derive(Debug, PartialEq, Eq)]
+enum DecodeLayerError {
+    Failed,
+    PostHDecompressionForbidden,
+    DecompressedCapExceeded { size: usize, max: usize },
+}
+
+fn decode_single_pdu_layers(
+    raw: &Bytes,
+    encs: &[ContentEncoding],
+    allow_decompression: bool,
+    max_decompressed_bytes: usize,
+) -> core::result::Result<Bytes, DecodeLayerError> {
     let mut data = raw.clone();
     for enc in encs.iter().rev() {
         match enc {
@@ -107,45 +233,87 @@ fn decode_single_pdu_layers(raw: &Bytes, encs: &[ContentEncoding]) -> Option<Byt
                 data = Bytes::from(hqfbp_rs::codec::scr_xor(&data, *poly));
             }
             ContentEncoding::Crc32 => {
-                let split_at = data.len().checked_sub(4)?;
+                let split_at = data.len().checked_sub(4).ok_or(DecodeLayerError::Failed)?;
                 let payload = data.slice(..split_at);
-                let expected = data.get(split_at..)?;
+                let expected = data.get(split_at..).ok_or(DecodeLayerError::Failed)?;
                 if hqfbp_rs::codec::crc32_std(&payload) != expected {
-                    return None;
+                    return Err(DecodeLayerError::Failed);
                 }
                 data = payload;
             }
             ContentEncoding::Crc16 => {
-                let split_at = data.len().checked_sub(2)?;
+                let split_at = data.len().checked_sub(2).ok_or(DecodeLayerError::Failed)?;
                 let payload = data.slice(..split_at);
-                let expected = data.get(split_at..)?;
+                let expected = data.get(split_at..).ok_or(DecodeLayerError::Failed)?;
                 if hqfbp_rs::codec::crc16_ccitt(&payload) != expected {
-                    return None;
+                    return Err(DecodeLayerError::Failed);
                 }
                 data = payload;
             }
             ContentEncoding::ReedSolomon(n, k) => {
-                let (decoded, _) = hqfbp_rs::codec::rs_decode(&data, *n, *k).ok()?;
+                let (decoded, _) = hqfbp_rs::codec::rs_decode(&data, *n, *k)
+                    .map_err(|_| DecodeLayerError::Failed)?;
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Conv(k_val, rate) => {
-                let (decoded, _) = hqfbp_rs::codec::conv_decode(&data, *k_val, rate).ok()?;
+                let (decoded, _) = hqfbp_rs::codec::conv_decode(&data, *k_val, rate)
+                    .map_err(|_| DecodeLayerError::Failed)?;
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Gzip => {
-                let decoded = hqfbp_rs::codec::gzip_decompress(&data).ok()?;
+                if !allow_decompression {
+                    return Err(DecodeLayerError::PostHDecompressionForbidden);
+                }
+                let decoded = hqfbp_rs::codec::gzip_decompress(&data)
+                    .map_err(|_| DecodeLayerError::Failed)?;
+                if decoded.len() > max_decompressed_bytes {
+                    return Err(DecodeLayerError::DecompressedCapExceeded {
+                        size: decoded.len(),
+                        max: max_decompressed_bytes,
+                    });
+                }
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Deflate => {
-                let decoded = hqfbp_rs::codec::deflate_decompress(&data).ok()?;
+                if !allow_decompression {
+                    return Err(DecodeLayerError::PostHDecompressionForbidden);
+                }
+                let decoded = hqfbp_rs::codec::deflate_decompress(&data)
+                    .map_err(|_| DecodeLayerError::Failed)?;
+                if decoded.len() > max_decompressed_bytes {
+                    return Err(DecodeLayerError::DecompressedCapExceeded {
+                        size: decoded.len(),
+                        max: max_decompressed_bytes,
+                    });
+                }
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Brotli => {
-                let decoded = hqfbp_rs::codec::brotli_decompress(&data).ok()?;
+                if !allow_decompression {
+                    return Err(DecodeLayerError::PostHDecompressionForbidden);
+                }
+                let decoded = hqfbp_rs::codec::brotli_decompress(&data)
+                    .map_err(|_| DecodeLayerError::Failed)?;
+                if decoded.len() > max_decompressed_bytes {
+                    return Err(DecodeLayerError::DecompressedCapExceeded {
+                        size: decoded.len(),
+                        max: max_decompressed_bytes,
+                    });
+                }
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Lzma => {
-                let decoded = hqfbp_rs::codec::lzma_decompress(&data).ok()?;
+                if !allow_decompression {
+                    return Err(DecodeLayerError::PostHDecompressionForbidden);
+                }
+                let decoded = hqfbp_rs::codec::lzma_decompress(&data)
+                    .map_err(|_| DecodeLayerError::Failed)?;
+                if decoded.len() > max_decompressed_bytes {
+                    return Err(DecodeLayerError::DecompressedCapExceeded {
+                        size: decoded.len(),
+                        max: max_decompressed_bytes,
+                    });
+                }
                 data = Bytes::from(decoded);
             }
             ContentEncoding::Chunk(_)
@@ -153,22 +321,26 @@ fn decode_single_pdu_layers(raw: &Bytes, encs: &[ContentEncoding]) -> Option<Byt
             | ContentEncoding::RaptorQDynamic(_, _)
             | ContentEncoding::LT(_, _, _)
             | ContentEncoding::LTDynamic(_, _) => {
-                return None;
+                return Err(DecodeLayerError::Failed);
             }
         }
     }
-    Some(data)
+    Ok(data)
 }
 
-fn decode_post_h_for_peek(raw: &Bytes, post_encs: &[ContentEncoding]) -> Option<(Header, Bytes)> {
-    if post_encs.is_empty() {
+fn decode_post_h_for_peek(
+    raw: &Bytes,
+    post_encs: &[ContentEncoding],
+    max_decompressed_bytes: usize,
+) -> Option<(Header, Bytes)> {
+    if post_encs.is_empty() || post_encs.iter().any(is_compression_encoding) {
         return None;
     }
-    let data = decode_single_pdu_layers(raw, post_encs)?;
+    let data = decode_single_pdu_layers(raw, post_encs, false, max_decompressed_bytes).ok()?;
     hqfbp_rs::unpack(data).ok()
 }
 
-fn header_peek_outcome(h: Header) -> PeekOutcome {
+fn header_peek_outcome(h: Header, matched_peer_encoding: Option<String>) -> PeekOutcome {
     let sender = h.src_callsign;
     let msg_id = h.original_message_id.or(h.message_id);
     let chunk_id = msg_id.map(|_| h.chunk_id.unwrap_or(0));
@@ -176,6 +348,7 @@ fn header_peek_outcome(h: Header) -> PeekOutcome {
         sender,
         msg_id,
         chunk_id,
+        matched_peer_encoding,
     }
 }
 
@@ -184,15 +357,17 @@ pub struct RxSessionManager {
     deframer: Deframer,
     peer_encodings: HashMap<String, Vec<ContentEncoding>>,
     announced_encodings: VecDeque<(Vec<ContentEncoding>, Instant)>,
+    announcement_pdus: VecDeque<(Option<String>, Bytes, Instant)>,
     senders: HashMap<Option<String>, SenderState>,
     lru_senders: VecDeque<Option<String>>,
-    completed_sessions: HashMap<(Option<String>, u32), Instant>,
-    completed_payloads: HashMap<(Option<String>, u64), Instant>,
-    rejected_sessions: HashMap<(Option<String>, u32), Instant>,
-    completed_messages: VecDeque<CompletedMessage>,
+    completed_sessions: BoundedTtlCache<(Option<String>, u32)>,
+    completed_payloads: BoundedTtlCache<(Option<String>, u64)>,
+    rejected_sessions: BoundedTtlCache<(Option<String>, u32)>,
+    completed_messages: BoundedVecDeque<CompletedMessage>,
     total_buffered_bytes: usize,
     max_concurrent_senders: usize,
     max_in_flight_bytes: usize,
+    max_announced_encodings: usize,
     session_ttl: Duration,
 }
 
@@ -204,21 +379,55 @@ impl RxSessionManager {
         max_in_flight_bytes: usize,
         session_ttl: Duration,
     ) -> Self {
+        Self::with_limits(
+            max_concurrent_senders,
+            max_in_flight_bytes,
+            session_ttl,
+            DEFAULT_MAX_COMPLETED_MESSAGES,
+            DEFAULT_MAX_DEDUP_ENTRIES,
+        )
+    }
+
+    /// Creates a new receiver session manager with explicit caps on completed message buffering
+    /// and TTL deduplication/rejection cache cardinality.
+    #[must_use]
+    pub fn with_limits(
+        max_concurrent_senders: usize,
+        max_in_flight_bytes: usize,
+        session_ttl: Duration,
+        max_completed_messages: usize,
+        max_dedup_entries: usize,
+    ) -> Self {
         Self {
             deframer: Deframer::new(),
             peer_encodings: HashMap::new(),
             announced_encodings: VecDeque::new(),
+            announcement_pdus: VecDeque::new(),
             senders: HashMap::new(),
             lru_senders: VecDeque::new(),
-            completed_sessions: HashMap::new(),
-            completed_payloads: HashMap::new(),
-            rejected_sessions: HashMap::new(),
-            completed_messages: VecDeque::new(),
+            completed_sessions: BoundedTtlCache::new(max_dedup_entries),
+            completed_payloads: BoundedTtlCache::new(max_dedup_entries),
+            rejected_sessions: BoundedTtlCache::new(max_dedup_entries),
+            completed_messages: BoundedVecDeque::new(max_completed_messages),
             total_buffered_bytes: 0,
             max_concurrent_senders,
             max_in_flight_bytes,
+            max_announced_encodings: DEFAULT_MAX_ANNOUNCED_ENCODINGS,
             session_ttl,
         }
+    }
+
+    /// Configures the maximum number of distinct announced encoding pipelines cached.
+    #[must_use]
+    pub fn with_max_announced_encodings(mut self, max_announced_encodings: usize) -> Self {
+        self.max_announced_encodings = max_announced_encodings;
+        while self.announced_encodings.len() > max_announced_encodings {
+            self.announced_encodings.pop_front();
+        }
+        while self.announcement_pdus.len() > max_announced_encodings {
+            self.announcement_pdus.pop_front();
+        }
+        self
     }
 
     /// Registers peer-specific content encodings for a remote callsign in the underlying deframer.
@@ -228,15 +437,45 @@ impl RxSessionManager {
         encodings: Vec<ContentEncoding>,
     ) {
         let callsign = callsign.into();
+        if has_post_h_compression(&encodings) {
+            warn!(
+                callsign = %callsign,
+                "Ignoring peer encoding pipeline with forbidden post-H compression layer"
+            );
+            return;
+        }
         self.peer_encodings
             .insert(callsign.clone(), encodings.clone());
-        self.deframer.register_peer_encodings(callsign, encodings);
+        self.deframer
+            .register_peer_encodings(callsign.clone(), encodings.clone());
+        let is_global = callsign == "__hailing__" || callsign == "__default__";
+        for (sender_key, state) in &mut self.senders {
+            if let Some(deframer) = state.deframer.as_mut()
+                && (is_global
+                    || sender_key
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&callsign)))
+            {
+                deframer.register_peer_encodings(callsign.clone(), encodings.clone());
+            }
+        }
     }
 
     /// Unregisters peer-specific content encodings for a remote callsign.
     pub fn unregister_peer_encodings(&mut self, callsign: &str) {
         self.peer_encodings.remove(callsign);
         self.deframer.unregister_peer_encodings(callsign);
+        let is_global = callsign == "__hailing__" || callsign == "__default__";
+        for (sender_key, state) in &mut self.senders {
+            if let Some(deframer) = state.deframer.as_mut()
+                && (is_global
+                    || sender_key
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(callsign)))
+            {
+                deframer.unregister_peer_encodings(callsign);
+            }
+        }
     }
 
     /// Returns the registered content encodings for a remote callsign, if any.
@@ -269,6 +508,220 @@ impl RxSessionManager {
         self.senders.len()
     }
 
+    /// Returns the configured maximum number of concurrent tracked senders.
+    #[must_use]
+    pub const fn max_concurrent_senders(&self) -> usize {
+        self.max_concurrent_senders
+    }
+
+    /// Returns the configured global in-flight buffer memory cap in bytes.
+    #[must_use]
+    pub const fn max_in_flight_bytes(&self) -> usize {
+        self.max_in_flight_bytes
+    }
+
+    /// Returns the number of completed messages currently buffered awaiting drain.
+    #[must_use]
+    pub fn completed_messages_len(&self) -> usize {
+        self.completed_messages.len()
+    }
+
+    /// Returns the hard upper bound on buffered completed messages.
+    #[must_use]
+    pub fn max_completed_messages(&self) -> usize {
+        self.completed_messages.capacity()
+    }
+
+    /// Returns the hard upper bound on each TTL deduplication/rejection cache.
+    #[must_use]
+    pub fn max_dedup_entries(&self) -> usize {
+        self.completed_sessions.capacity()
+    }
+
+    /// Returns `(completed_sessions, completed_payloads, rejected_sessions)` entry counts.
+    #[must_use]
+    pub fn dedup_counts(&self) -> (usize, usize, usize) {
+        (
+            self.completed_sessions.len(),
+            self.completed_payloads.len(),
+            self.rejected_sessions.len(),
+        )
+    }
+
+    /// Returns the number of cached announced encoding pipelines (`<= max_announced_encodings`).
+    #[must_use]
+    pub fn announced_encodings_len(&self) -> usize {
+        self.announced_encodings.len()
+    }
+
+    /// Returns the configured maximum number of cached announced encoding pipelines.
+    #[must_use]
+    pub const fn max_announced_encodings(&self) -> usize {
+        self.max_announced_encodings
+    }
+
+    /// Returns the total number of active incomplete reassembly sessions held across
+    /// all underlying `Deframer` instances.
+    #[must_use]
+    pub fn active_deframer_sessions_count(&self) -> usize {
+        let per_sender: usize = self
+            .senders
+            .values()
+            .filter_map(|s| s.deframer.as_ref())
+            .map(Deframer::active_sessions_count)
+            .sum();
+        self.deframer
+            .active_sessions_count()
+            .saturating_add(per_sender)
+    }
+
+    fn build_sender_deframer(&self, sender: &str, matched_peer_key: Option<&str>) -> Deframer {
+        let mut deframer = Deframer::new();
+        for (key, encs) in &self.peer_encodings {
+            if key == "__hailing__"
+                || key == "__default__"
+                || key.eq_ignore_ascii_case(sender)
+                || matched_peer_key.is_some_and(|m| m == key.as_str())
+            {
+                deframer.register_peer_encodings(key.clone(), encs.clone());
+            }
+        }
+        for (ann_sender, raw_ann, _) in &self.announcement_pdus {
+            if ann_sender.as_deref() == Some(sender) || ann_sender.is_none() {
+                deframer.receive_bytes(raw_ann);
+                while deframer.next_event().is_some() {}
+            }
+        }
+        deframer
+    }
+
+    fn record_announcement_pdu(&mut self, sender: Option<String>, pdu: &[u8]) {
+        if self.max_announced_encodings > 0 {
+            let raw = Bytes::copy_from_slice(pdu);
+            if let Some(pos) = self
+                .announcement_pdus
+                .iter()
+                .position(|(s, bytes, _)| s == &sender && bytes == &raw)
+            {
+                self.announcement_pdus.remove(pos);
+            }
+            while self.announcement_pdus.len() >= self.max_announced_encodings {
+                self.announcement_pdus.pop_front();
+            }
+            self.announcement_pdus
+                .push_back((sender.clone(), raw, Instant::now()));
+        }
+
+        // Verified announcements are processed directly by `Deframer::handle_announcement`
+        // without creating a reassembly session in `Deframer::sessions`.
+        self.deframer.receive_bytes(pdu);
+        let fallback_events = Self::drain_events_from(&mut self.deframer);
+        let _ = self.process_deframer_events(fallback_events, None, true);
+
+        if let Some(ref call) = sender {
+            let events = if let Some(state) = self.senders.get_mut(&Some(call.clone()))
+                && let Some(deframer) = state.deframer.as_mut()
+            {
+                deframer.receive_bytes(pdu);
+                Self::drain_events_from(deframer)
+            } else {
+                Vec::new()
+            };
+            if !events.is_empty() {
+                let _ = self.process_deframer_events(events, None, false);
+            }
+        } else {
+            let mut all_events = Vec::new();
+            for state in self.senders.values_mut() {
+                if let Some(deframer) = state.deframer.as_mut() {
+                    deframer.receive_bytes(pdu);
+                    all_events.extend(Self::drain_events_from(deframer));
+                }
+            }
+            if !all_events.is_empty() {
+                let _ = self.process_deframer_events(all_events, None, false);
+            }
+        }
+    }
+
+    fn drain_events_from(deframer: &mut Deframer) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Some(ev) = deframer.next_event() {
+            events.push(ev);
+        }
+        events
+    }
+
+    fn reset_fallback_deframer(&mut self, extra_callsigns: &[String]) {
+        let mut preserved: HashMap<String, Vec<ContentEncoding>> = self.peer_encodings.clone();
+        for call in extra_callsigns {
+            if !preserved.contains_key(call)
+                && let Some(encs) = self.deframer.peer_encodings(call)
+            {
+                preserved.insert(call.clone(), encs.to_vec());
+            }
+        }
+        for sender in self.senders.keys().flatten() {
+            if !preserved.contains_key(sender)
+                && let Some(encs) = self.deframer.peer_encodings(sender)
+            {
+                preserved.insert(sender.clone(), encs.to_vec());
+            }
+        }
+        for (sender, _) in self.rejected_sessions.entries.keys() {
+            if let Some(call) = sender
+                && !preserved.contains_key(call)
+                && let Some(encs) = self.deframer.peer_encodings(call)
+            {
+                preserved.insert(call.clone(), encs.to_vec());
+            }
+        }
+        for (sender, _) in self.completed_sessions.entries.keys() {
+            if let Some(call) = sender
+                && !preserved.contains_key(call)
+                && let Some(encs) = self.deframer.peer_encodings(call)
+            {
+                preserved.insert(call.clone(), encs.to_vec());
+            }
+        }
+
+        let mut fresh = Deframer::new();
+        for (call, encs) in preserved {
+            fresh.register_peer_encodings(call, encs);
+        }
+        for (_, raw_ann, _) in &self.announcement_pdus {
+            fresh.receive_bytes(raw_ann);
+            while fresh.next_event().is_some() {}
+        }
+        self.deframer = fresh;
+
+        let fallback_sessions: Vec<(Option<String>, u32)> = self
+            .senders
+            .iter()
+            .flat_map(|(sender, state)| {
+                state
+                    .fallback_message_ids
+                    .iter()
+                    .map(move |&mid| (sender.clone(), mid))
+            })
+            .collect();
+        for (sender, mid) in fallback_sessions {
+            self.reclaim_session(&sender, mid);
+            self.prune_sender_if_empty(&sender);
+        }
+
+        if let Some(none_state) = self.senders.get_mut(&None)
+            && none_state.active_message_ids.is_empty()
+            && none_state.buffered_bytes > 0
+        {
+            self.total_buffered_bytes = self
+                .total_buffered_bytes
+                .saturating_sub(none_state.buffered_bytes);
+            none_state.buffered_bytes = 0;
+        }
+        self.prune_sender_if_empty(&None);
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) fn lru_list(&self) -> Vec<Option<String>> {
@@ -292,7 +745,12 @@ impl RxSessionManager {
         self.sweep_expired(self.session_ttl)
     }
 
-    fn record_announcement_payload(&mut self, header: &Header, mut verified_payload: Bytes) {
+    fn record_announcement_payload(
+        &mut self,
+        header: &Header,
+        mut verified_payload: Bytes,
+    ) -> Result<()> {
+        let per_sender_cap = self.per_sender_byte_cap();
         if let Some(size) = header.payload_size
             && let Ok(size_usize) = usize::try_from(size)
             && verified_payload.len() > size_usize
@@ -301,35 +759,94 @@ impl RxSessionManager {
         }
 
         if let Some(ce) = &header.content_encoding {
+            if has_post_h_compression(&ce.0) {
+                return Err(Error::InvalidEncoding(
+                    "post-H decompression layers are forbidden".to_string(),
+                ));
+            }
             let pre = pre_h_encodings(&ce.0);
-            if !pre.is_empty()
-                && let Some(decoded) = decode_single_pdu_layers(&verified_payload, pre)
-            {
-                verified_payload = decoded;
+            if !pre.is_empty() {
+                if pre.iter().any(is_compression_encoding)
+                    && let Some(declared_size) = header.file_size
+                    && declared_size > per_sender_cap as u64
+                {
+                    return Err(Error::MemoryCapExceeded {
+                        current: usize::try_from(declared_size).unwrap_or(usize::MAX),
+                        max: per_sender_cap,
+                    });
+                }
+                match decode_single_pdu_layers(&verified_payload, pre, true, per_sender_cap) {
+                    Ok(decoded) => verified_payload = decoded,
+                    Err(DecodeLayerError::DecompressedCapExceeded { size, max }) => {
+                        return Err(Error::MemoryCapExceeded { current: size, max });
+                    }
+                    Err(DecodeLayerError::PostHDecompressionForbidden) => {
+                        return Err(Error::InvalidEncoding(
+                            "post-H decompression layers are forbidden".to_string(),
+                        ));
+                    }
+                    Err(DecodeLayerError::Failed) => {}
+                }
             }
         }
 
         if let Ok((ann_header, _)) = hqfbp_rs::unpack(verified_payload)
             && let Some(ce) = ann_header.content_encoding
-            && !post_h_encodings(&ce.0).is_empty()
         {
-            if let Some(pos) = self
-                .announced_encodings
-                .iter()
-                .position(|(encs, _)| encs == &ce.0)
-            {
-                self.announced_encodings.remove(pos);
+            if has_post_h_compression(&ce.0) {
+                return Err(Error::InvalidEncoding(
+                    "announced post-H decompression layers are forbidden".to_string(),
+                ));
             }
-            if self.announced_encodings.len() >= MAX_ANNOUNCED_ENCODINGS {
-                self.announced_encodings.pop_front();
+            if !post_h_encodings(&ce.0).is_empty() && self.max_announced_encodings > 0 {
+                if let Some(pos) = self
+                    .announced_encodings
+                    .iter()
+                    .position(|(encs, _)| encs == &ce.0)
+                {
+                    self.announced_encodings.remove(pos);
+                }
+                while self.announced_encodings.len() >= self.max_announced_encodings {
+                    self.announced_encodings.pop_front();
+                }
+                self.announced_encodings.push_back((ce.0, Instant::now()));
             }
-            self.announced_encodings.push_back((ce.0, Instant::now()));
         }
+        Ok(())
+    }
+
+    fn validate_data_header(&self, h: &Header) -> Result<()> {
+        if let Some(ce) = &h.content_encoding {
+            if has_post_h_compression(&ce.0) {
+                return Err(Error::InvalidEncoding(
+                    "post-H decompression layers are forbidden".to_string(),
+                ));
+            }
+            let per_sender_cap = self.per_sender_byte_cap();
+            if ce.0.iter().any(is_compression_encoding)
+                && let Some(declared_size) = h.file_size
+                && declared_size > per_sender_cap as u64
+            {
+                return Err(Error::MemoryCapExceeded {
+                    current: usize::try_from(declared_size).unwrap_or(usize::MAX),
+                    max: per_sender_cap,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn peek_pdu_header(&mut self, pdu: &[u8]) -> PeekOutcome {
         let raw = Bytes::copy_from_slice(pdu);
+        let per_sender_cap = self.per_sender_byte_cap();
         if let Ok((h, payload)) = hqfbp_rs::unpack(raw.clone()) {
+            if let Some(ce) = &h.content_encoding
+                && has_post_h_compression(&ce.0)
+            {
+                return PeekOutcome::Rejected(Error::InvalidEncoding(
+                    "post-H decompression layers are forbidden".to_string(),
+                ));
+            }
             if let Some(ce) = &h.content_encoding
                 && is_incomplete_post_h_fragment(&h, payload.len(), post_h_encodings(&ce.0))
             {
@@ -337,6 +854,7 @@ impl RxSessionManager {
                     sender: None,
                     msg_id: None,
                     chunk_id: None,
+                    matched_peer_encoding: None,
                 };
             }
             if h.is_announcement() {
@@ -345,17 +863,24 @@ impl RxSessionManager {
                     if post.is_empty() {
                         Some(payload)
                     } else {
-                        decode_post_h_for_peek(&raw, post).map(|(_, clean_payload)| clean_payload)
+                        decode_post_h_for_peek(&raw, post, per_sender_cap)
+                            .map(|(_, clean_payload)| clean_payload)
                     }
                 } else {
                     Some(payload)
                 };
                 if let Some(clean_payload) = verified_payload {
-                    self.record_announcement_payload(&h, clean_payload);
-                    return PeekOutcome::Announcement;
+                    let ann_sender = h.src_callsign.clone();
+                    return match self.record_announcement_payload(&h, clean_payload) {
+                        Ok(()) => PeekOutcome::Announcement { sender: ann_sender },
+                        Err(err) => PeekOutcome::Rejected(err),
+                    };
                 }
             }
-            return header_peek_outcome(h);
+            if let Err(err) = self.validate_data_header(&h) {
+                return PeekOutcome::Rejected(err);
+            }
+            return header_peek_outcome(h, None);
         }
 
         if self.announced_encodings.is_empty() && self.peer_encodings.is_empty() {
@@ -363,11 +888,12 @@ impl RxSessionManager {
                 sender: None,
                 msg_id: None,
                 chunk_id: None,
+                matched_peer_encoding: None,
             };
         }
 
         let mut tried_posts: Vec<&[ContentEncoding]> = Vec::new();
-        let mut decoded: Option<(Header, Bytes)> = None;
+        let mut decoded: Option<(Header, Bytes, Option<String>)> = None;
 
         // Try newest announcements first, matching Deframer Phase 2 priority.
         for (encs, _) in self.announced_encodings.iter().rev() {
@@ -376,27 +902,28 @@ impl RxSessionManager {
                 continue;
             }
             tried_posts.push(post);
-            if let Some(pair) = decode_post_h_for_peek(&raw, post) {
-                decoded = Some(pair);
+            if let Some((h, clean_payload)) = decode_post_h_for_peek(&raw, post, per_sender_cap) {
+                decoded = Some((h, clean_payload, None));
                 break;
             }
         }
 
         if decoded.is_none() {
-            let mut fallback: Option<(Header, Bytes)> = None;
+            let mut fallback: Option<(Header, Bytes, Option<String>)> = None;
             for (peer_callsign, encs) in &self.peer_encodings {
                 let post = post_h_encodings(encs);
                 if post.is_empty() || tried_posts.contains(&post) {
                     continue;
                 }
                 tried_posts.push(post);
-                if let Some((h, clean_payload)) = decode_post_h_for_peek(&raw, post) {
+                if let Some((h, clean_payload)) = decode_post_h_for_peek(&raw, post, per_sender_cap)
+                {
                     if h.src_callsign.as_deref() == Some(peer_callsign.as_str()) {
-                        decoded = Some((h, clean_payload));
+                        decoded = Some((h, clean_payload, Some(peer_callsign.clone())));
                         break;
                     }
                     if fallback.is_none() {
-                        fallback = Some((h, clean_payload));
+                        fallback = Some((h, clean_payload, Some(peer_callsign.clone())));
                     }
                 }
             }
@@ -405,18 +932,32 @@ impl RxSessionManager {
             }
         }
 
-        if let Some((h, clean_payload)) = decoded {
-            if h.is_announcement() {
-                self.record_announcement_payload(&h, clean_payload);
-                return PeekOutcome::Announcement;
+        if let Some((h, clean_payload, matched_key)) = decoded {
+            if let Some(ce) = &h.content_encoding
+                && has_post_h_compression(&ce.0)
+            {
+                return PeekOutcome::Rejected(Error::InvalidEncoding(
+                    "post-H decompression layers are forbidden".to_string(),
+                ));
             }
-            return header_peek_outcome(h);
+            if h.is_announcement() {
+                let ann_sender = h.src_callsign.clone();
+                return match self.record_announcement_payload(&h, clean_payload) {
+                    Ok(()) => PeekOutcome::Announcement { sender: ann_sender },
+                    Err(err) => PeekOutcome::Rejected(err),
+                };
+            }
+            if let Err(err) = self.validate_data_header(&h) {
+                return PeekOutcome::Rejected(err);
+            }
+            return header_peek_outcome(h, matched_key);
         }
 
         PeekOutcome::Data {
             sender: None,
             msg_id: None,
             chunk_id: None,
+            matched_peer_encoding: None,
         }
     }
 
@@ -470,6 +1011,7 @@ impl RxSessionManager {
     fn reclaim_session(&mut self, sender: &Option<String>, mid: u32) {
         if let Some(state) = self.senders.get_mut(sender) {
             state.active_message_ids.remove(&mid);
+            state.fallback_message_ids.remove(&mid);
             state.chunk_bytes.retain(|(msg_id, _), _| *msg_id != mid);
             if let Some(bytes) = state.session_bytes.remove(&mid) {
                 let actual = bytes.min(state.buffered_bytes);
@@ -495,6 +1037,7 @@ impl RxSessionManager {
                 if *sb == 0 {
                     state.session_bytes.remove(&attr.msg_id);
                     state.active_message_ids.remove(&attr.msg_id);
+                    state.fallback_message_ids.remove(&attr.msg_id);
                 }
             }
             if let Some(cid) = attr.chunk_id {
@@ -513,6 +1056,7 @@ impl RxSessionManager {
         src: Option<String>,
         mid: Option<u32>,
         cid: Option<u32>,
+        from_fallback: bool,
     ) -> Result<Option<AttributedPdu>> {
         // Move bytes out of `orig_sender` first so pruning, TTL sweeps, cap checks,
         // and rejection cannot double-subtract from `total_buffered_bytes`.
@@ -568,8 +1112,10 @@ impl RxSessionManager {
                 last_active: Instant::now(),
                 buffered_bytes: 0,
                 active_message_ids: HashSet::new(),
+                fallback_message_ids: HashSet::new(),
                 session_bytes: HashMap::new(),
                 chunk_bytes: HashMap::new(),
+                deframer: None,
             });
         dest_state.buffered_bytes = dest_state.buffered_bytes.saturating_add(held_len);
         dest_state.last_active = Instant::now();
@@ -581,6 +1127,9 @@ impl RxSessionManager {
         let session_entry = dest_state.session_bytes.entry(id).or_default();
         *session_entry = session_entry.saturating_add(held_len);
         dest_state.active_message_ids.insert(id);
+        if from_fallback {
+            dest_state.fallback_message_ids.insert(id);
+        }
         let mut replaced = false;
         if let Some(chunk_id) = cid
             && let Some(prev_chunk_len) = dest_state.chunk_bytes.insert((id, chunk_id), held_len)
@@ -623,6 +1172,7 @@ impl RxSessionManager {
             && let Some(oldest_sender) = self.lru_senders.remove(idx)
             && let Some(state) = self.senders.remove(&oldest_sender)
         {
+            let had_fallback = oldest_sender.is_none() || !state.fallback_message_ids.is_empty();
             self.total_buffered_bytes = self
                 .total_buffered_bytes
                 .saturating_sub(state.buffered_bytes);
@@ -630,11 +1180,14 @@ impl RxSessionManager {
                 "Evicted oldest sender {:?} ({}) to enforce resource limits",
                 oldest_sender, state.buffered_bytes
             );
-            // Sweep only expired sessions in the underlying deframer without wiping active senders
-            let expired = self.deframer.cleanup_expired(self.session_ttl);
-            self.reclaim_expired_sessions(&expired);
-            for mid in state.active_message_ids {
+            for mid in &state.active_message_ids {
                 debug!("Evicted session for ({:?}, {mid})", oldest_sender);
+            }
+            // Dropping `state` immediately frees its isolated per-sender `Deframer`.
+            drop(state);
+            if had_fallback {
+                let extra: Vec<String> = oldest_sender.into_iter().collect();
+                self.reset_fallback_deframer(&extra);
             }
             return true;
         }
@@ -656,20 +1209,20 @@ impl RxSessionManager {
         }
 
         // Quick peek at the sender callsign, message ID, and chunk ID (including outer-encoded PDUs)
-        let (peek_sender, peek_msg_id, peek_chunk_id) = match self.peek_pdu_header(pdu) {
-            PeekOutcome::Announcement => {
-                // Verified announcements are processed directly by `Deframer::handle_announcement`
-                // without creating a reassembly session in `Deframer::sessions`.
-                self.deframer.receive_bytes(pdu);
-                self.poll_deframer_events();
-                return Ok(());
-            }
-            PeekOutcome::Data {
-                sender,
-                msg_id,
-                chunk_id,
-            } => (sender, msg_id, chunk_id),
-        };
+        let (peek_sender, peek_msg_id, peek_chunk_id, matched_peer_encoding) =
+            match self.peek_pdu_header(pdu) {
+                PeekOutcome::Announcement { sender } => {
+                    self.record_announcement_pdu(sender, pdu);
+                    return Ok(());
+                }
+                PeekOutcome::Rejected(err) => return Err(err),
+                PeekOutcome::Data {
+                    sender,
+                    msg_id,
+                    chunk_id,
+                    matched_peer_encoding,
+                } => (sender, msg_id, chunk_id, matched_peer_encoding),
+            };
 
         // Deduplicate chunks belonging to an already completed message
         if let Some(mid) = peek_msg_id
@@ -700,20 +1253,8 @@ impl RxSessionManager {
         let per_sender_cap = self.per_sender_byte_cap();
         let mut swept_expired = false;
 
-        // Ensure we do not exceed sender count limit; clean up TTL-expired sessions first
-        if !self.senders.contains_key(&peek_sender)
-            && self.senders.len() >= self.max_concurrent_senders
-        {
-            self.sweep_expired(self.session_ttl);
-            swept_expired = true;
-            if !self.senders.contains_key(&peek_sender)
-                && self.senders.len() >= self.max_concurrent_senders
-            {
-                self.evict_oldest_sender(None);
-            }
-        }
-
-        // Enforce per-sender byte cap (max_in_flight_bytes / 2) to prevent single-sender starvation
+        // Enforce per-sender byte cap (max_in_flight_bytes / 2) BEFORE any eviction or Deframer
+        // ingestion to prevent single-sender starvation and eviction-by-oversized-PDU.
         let mut old_chunk_len = self.existing_chunk_bytes(&peek_sender, peek_msg_id, peek_chunk_id);
         let mut sender_buffered = self
             .senders
@@ -721,22 +1262,40 @@ impl RxSessionManager {
             .map_or(0, |s| s.buffered_bytes)
             .saturating_sub(old_chunk_len);
         if sender_buffered.saturating_add(pdu_len) > per_sender_cap {
-            if !swept_expired {
-                self.sweep_expired(self.session_ttl);
-                swept_expired = true;
-                old_chunk_len = self.existing_chunk_bytes(&peek_sender, peek_msg_id, peek_chunk_id);
-                sender_buffered = self
-                    .senders
-                    .get(&peek_sender)
-                    .map_or(0, |s| s.buffered_bytes)
-                    .saturating_sub(old_chunk_len);
-            }
+            self.sweep_expired(self.session_ttl);
+            swept_expired = true;
+            old_chunk_len = self.existing_chunk_bytes(&peek_sender, peek_msg_id, peek_chunk_id);
+            sender_buffered = self
+                .senders
+                .get(&peek_sender)
+                .map_or(0, |s| s.buffered_bytes)
+                .saturating_sub(old_chunk_len);
             if sender_buffered.saturating_add(pdu_len) > per_sender_cap {
                 return Err(Error::MemoryCapExceeded {
                     current: sender_buffered.saturating_add(pdu_len),
                     max: per_sender_cap,
                 });
             }
+        }
+
+        // Ensure we do not exceed sender count limit; clean up TTL-expired sessions first
+        if !self.senders.contains_key(&peek_sender)
+            && self.senders.len() >= self.max_concurrent_senders
+        {
+            if !swept_expired {
+                self.sweep_expired(self.session_ttl);
+                swept_expired = true;
+            }
+            if !self.senders.contains_key(&peek_sender)
+                && self.senders.len() >= self.max_concurrent_senders
+                && !self.evict_oldest_sender(None)
+            {
+                return Err(Error::MemoryCapExceeded {
+                    current: pdu_len,
+                    max: 0,
+                });
+            }
+            old_chunk_len = self.existing_chunk_bytes(&peek_sender, peek_msg_id, peek_chunk_id);
         }
 
         // Ensure we do not exceed total buffer memory limit; clean up TTL-expired sessions first
@@ -783,6 +1342,23 @@ impl RxSessionManager {
             }
         }
 
+        // Prepare isolated per-sender Deframer if this sender does not yet have one.
+        let need_sender_deframer = peek_sender.as_ref().is_some_and(|_| {
+            self.senders
+                .get(&peek_sender)
+                .is_none_or(|s| s.deframer.is_none())
+        });
+        let fresh_sender_deframer = if need_sender_deframer && let Some(ref call) = peek_sender {
+            Some(self.build_sender_deframer(call, matched_peer_encoding.as_deref()))
+        } else {
+            None
+        };
+        let matched_encs_to_sync = matched_peer_encoding.as_ref().and_then(|key| {
+            self.peer_encodings
+                .get(key)
+                .map(|encs| (key.clone(), encs.clone()))
+        });
+
         // Update memory and sender accounting
         self.total_buffered_bytes = self.total_buffered_bytes.saturating_add(pdu_len);
         self.touch_sender(&peek_sender);
@@ -794,9 +1370,22 @@ impl RxSessionManager {
                 last_active: Instant::now(),
                 buffered_bytes: 0,
                 active_message_ids: HashSet::new(),
+                fallback_message_ids: HashSet::new(),
                 session_bytes: HashMap::new(),
                 chunk_bytes: HashMap::new(),
+                deframer: None,
             });
+        if sender_entry.deframer.is_none()
+            && let Some(df) = fresh_sender_deframer
+        {
+            sender_entry.deframer = Some(df);
+        }
+        if let Some((ref key, ref encs)) = matched_encs_to_sync
+            && let Some(df) = sender_entry.deframer.as_mut()
+            && df.peer_encodings(key).is_none()
+        {
+            df.register_peer_encodings(key.clone(), encs.clone());
+        }
         sender_entry.buffered_bytes = sender_entry.buffered_bytes.saturating_add(pdu_len);
         sender_entry.last_active = Instant::now();
         if let Some(mid) = peek_msg_id {
@@ -809,33 +1398,59 @@ impl RxSessionManager {
         }
 
         let unattributed = if peek_msg_id.is_none() {
-            Some((peek_sender, pdu_len))
+            Some((peek_sender.clone(), pdu_len))
         } else {
             None
         };
 
-        // Feed to deframer
-        self.deframer.receive_bytes(pdu);
-        self.poll_deframer_events_with_pending(unattributed)?;
+        // Feed to the sender's isolated Deframer when identified, else fallback Deframer.
+        let (events, from_fallback) = if peek_sender.is_some()
+            && let Some(state) = self.senders.get_mut(&peek_sender)
+            && let Some(deframer) = state.deframer.as_mut()
+        {
+            deframer.receive_bytes(pdu);
+            (Self::drain_events_from(deframer), false)
+        } else {
+            self.deframer.receive_bytes(pdu);
+            (Self::drain_events_from(&mut self.deframer), true)
+        };
+
+        self.process_deframer_events(events, unattributed, from_fallback)?;
 
         Ok(())
     }
 
     fn poll_deframer_events(&mut self) {
-        let _ = self.poll_deframer_events_with_pending(None);
+        let fallback_events = Self::drain_events_from(&mut self.deframer);
+        if !fallback_events.is_empty() {
+            let _ = self.process_deframer_events(fallback_events, None, true);
+        }
+        let mut sender_events = Vec::new();
+        for state in self.senders.values_mut() {
+            if let Some(deframer) = state.deframer.as_mut() {
+                sender_events.extend(Self::drain_events_from(deframer));
+            }
+        }
+        if !sender_events.is_empty() {
+            let _ = self.process_deframer_events(sender_events, None, false);
+        }
     }
 
-    fn poll_deframer_events_with_pending(
+    fn process_deframer_events(
         &mut self,
+        events: Vec<Event>,
         mut pending_unattributed: Option<(Option<String>, usize)>,
+        from_fallback: bool,
     ) -> Result<()> {
         let mut last_mid_by_sender: HashMap<Option<String>, u32> = HashMap::new();
         let mut cap_error: Option<Error> = None;
         let mut rejected_session: Option<(Option<String>, Option<u32>)> = None;
         let mut saw_completed_pdu = false;
         let mut last_attributed: Option<AttributedPdu> = None;
+        let mut should_reset_fallback = false;
+        let mut fallback_extra_callsigns: Vec<String> = Vec::new();
 
-        while let Some(ev) = self.deframer.next_event() {
+        for ev in events {
             match ev {
                 Event::PDU(p) => {
                     let src = p.header.src_callsign;
@@ -843,6 +1458,33 @@ impl RxSessionManager {
                     let cid = mid.map(|_| p.header.chunk_id.unwrap_or(0));
                     if let Some(id) = mid {
                         last_mid_by_sender.insert(src.clone(), id);
+                    }
+
+                    // Bound decompressed/decoded PDU payload to per_sender_byte_cap.
+                    let per_sender_cap = self.per_sender_byte_cap();
+                    if p.payload.len() > per_sender_cap {
+                        if let Some((orig_sender, unattrib_len)) = pending_unattributed.take() {
+                            let _ = self.take_unattributed_from_sender(&orig_sender, unattrib_len);
+                            self.prune_sender_if_empty(&orig_sender);
+                        }
+                        if let Some(id) = mid {
+                            self.rejected_sessions
+                                .insert((src.clone(), id), Instant::now());
+                            self.reclaim_session(&src, id);
+                            self.prune_sender_if_empty(&src);
+                        }
+                        if from_fallback {
+                            should_reset_fallback = true;
+                            if let Some(ref call) = src {
+                                fallback_extra_callsigns.push(call.clone());
+                            }
+                        }
+                        cap_error = Some(Error::MemoryCapExceeded {
+                            current: p.payload.len(),
+                            max: per_sender_cap,
+                        });
+                        rejected_session = Some((src, mid));
+                        continue;
                     }
 
                     // If this decoded PDU belongs to an already-completed session, do not
@@ -876,6 +1518,12 @@ impl RxSessionManager {
                             current: dest_buffered.saturating_add(rejected_len),
                             max: per_sender_cap,
                         });
+                        if from_fallback {
+                            should_reset_fallback = true;
+                            if let Some(ref call) = src {
+                                fallback_extra_callsigns.push(call.clone());
+                            }
+                        }
                         rejected_session = Some((src, mid));
                         continue;
                     }
@@ -887,6 +1535,7 @@ impl RxSessionManager {
                             src.clone(),
                             mid,
                             cid,
+                            from_fallback,
                         ) {
                             Ok(attributed) => {
                                 last_attributed = attributed;
@@ -895,6 +1544,14 @@ impl RxSessionManager {
                                 if let Some(id) = mid {
                                     self.rejected_sessions
                                         .insert((src.clone(), id), Instant::now());
+                                    self.reclaim_session(&src, id);
+                                    self.prune_sender_if_empty(&src);
+                                }
+                                if from_fallback {
+                                    should_reset_fallback = true;
+                                    if let Some(ref call) = src {
+                                        fallback_extra_callsigns.push(call.clone());
+                                    }
                                 }
                                 cap_error = Some(err);
                                 rejected_session = Some((src, mid));
@@ -927,8 +1584,10 @@ impl RxSessionManager {
                     if let Some(state) = self.senders.get_mut(&src) {
                         let finished_ids: Vec<u32> = if let Some(id) = mid {
                             state.active_message_ids.remove(&id);
+                            state.fallback_message_ids.remove(&id);
                             vec![id]
                         } else {
+                            state.fallback_message_ids.clear();
                             state.active_message_ids.drain().collect()
                         };
                         let mut deducted = 0usize;
@@ -956,9 +1615,18 @@ impl RxSessionManager {
                             self.total_buffered_bytes.saturating_sub(actual);
                     }
 
-                    if is_rejected {
+                    let per_sender_cap = self.per_sender_byte_cap();
+                    let exceeds_decompressed_cap = me.payload.len() > per_sender_cap;
+                    if exceeds_decompressed_cap && cap_error.is_none() {
+                        cap_error = Some(Error::MemoryCapExceeded {
+                            current: me.payload.len(),
+                            max: per_sender_cap,
+                        });
+                    }
+
+                    if is_rejected || exceeds_decompressed_cap {
                         debug!(
-                            "Dropping completed message {:?} from {:?} because chunk exceeded per-sender cap",
+                            "Dropping completed message {:?} from {:?} because payload/chunk exceeded per-sender cap",
                             mid, src
                         );
                         continue;
@@ -973,12 +1641,21 @@ impl RxSessionManager {
                     }
                     self.completed_payloads.insert(dup_key, completion_time);
 
-                    self.completed_messages.push_back(CompletedMessage {
-                        src_callsign: src,
-                        dst_callsign: dst,
-                        message_id: mid,
-                        payload: me.payload,
-                    });
+                    if self
+                        .completed_messages
+                        .push_back_evicting_oldest(CompletedMessage {
+                            src_callsign: src,
+                            dst_callsign: dst,
+                            message_id: mid,
+                            payload: me.payload,
+                        })
+                        .is_some()
+                    {
+                        warn!(
+                            cap = self.completed_messages.capacity(),
+                            "Completed HQFBP message queue full; evicted oldest undrained message"
+                        );
+                    }
                 }
                 Event::SessionExpired(se) => {
                     // Sessions returned by `Deframer::cleanup_expired` are already reclaimed
@@ -1013,6 +1690,10 @@ impl RxSessionManager {
             self.prune_sender_if_empty(&orig_sender);
         }
 
+        if should_reset_fallback {
+            self.reset_fallback_deframer(&fallback_extra_callsigns);
+        }
+
         if let Some(err) = cap_error {
             return Err(err);
         }
@@ -1031,7 +1712,12 @@ impl RxSessionManager {
     }
 
     pub(crate) fn sweep_expired_at(&mut self, now: Instant, timeout: Duration) -> usize {
-        let expired = self.deframer.cleanup_expired(timeout);
+        let mut expired = self.deframer.cleanup_expired(timeout);
+        for state in self.senders.values_mut() {
+            if let Some(deframer) = state.deframer.as_mut() {
+                expired.extend(deframer.cleanup_expired(timeout));
+            }
+        }
         let count = expired.len();
         self.reclaim_expired_sessions(&expired);
 
@@ -1043,8 +1729,16 @@ impl RxSessionManager {
             }
         }
 
+        let mut had_stale_fallback = false;
+        let mut stale_extra_callsigns = Vec::new();
         for stale in stale_senders {
             if let Some(removed) = self.senders.remove(&stale) {
+                if stale.is_none() || !removed.fallback_message_ids.is_empty() {
+                    had_stale_fallback = true;
+                    if let Some(ref call) = stale {
+                        stale_extra_callsigns.push(call.clone());
+                    }
+                }
                 self.total_buffered_bytes = self
                     .total_buffered_bytes
                     .saturating_sub(removed.buffered_bytes);
@@ -1062,6 +1756,12 @@ impl RxSessionManager {
             .retain(|_, time| now.duration_since(*time) < timeout);
         self.announced_encodings
             .retain(|(_, time)| now.duration_since(*time) < timeout);
+        self.announcement_pdus
+            .retain(|(_, _, time)| now.duration_since(*time) < timeout);
+
+        if had_stale_fallback || timeout.is_zero() {
+            self.reset_fallback_deframer(&stale_extra_callsigns);
+        }
 
         count
     }
@@ -2637,5 +3337,326 @@ mod tests {
         );
         assert_accounting_invariants(&mgr_cap);
         Ok(())
+    }
+
+    #[test]
+    fn test_bounded_completed_messages_and_dedup_caches() {
+        let mut mgr = RxSessionManager::with_limits(
+            10,
+            1024 * 1024,
+            Duration::from_secs(60),
+            3, // max_completed_messages
+            4, // max_dedup_entries
+        );
+        assert_eq!(mgr.max_completed_messages(), 3);
+        assert_eq!(mgr.max_dedup_entries(), 4);
+
+        for i in 1..=10u32 {
+            let mut pdu_gen = PDUGenerator::new(
+                Some(format!("STA{i}")),
+                None,
+                Some(vec![ContentEncoding::H, ContentEncoding::Crc32]),
+                None,
+                i,
+            );
+            let payload = format!("unique payload number {i}");
+            for pdu in pdu_gen.generate(payload.as_bytes(), None).unwrap() {
+                mgr.process_pdu(&pdu).unwrap();
+            }
+            assert!(mgr.completed_messages_len() <= 3);
+            let (cs, cp, rs) = mgr.dedup_counts();
+            assert!(cs <= 4);
+            assert!(cp <= 4);
+            assert!(rs <= 4);
+        }
+
+        let drained = mgr.drain_completed_messages();
+        assert_eq!(drained.len(), 3);
+        // FIFO eviction preserves the 3 most recent undrained messages (8, 9, 10)
+        assert_eq!(drained[0].payload.as_ref(), b"unique payload number 8");
+        assert_eq!(drained[1].payload.as_ref(), b"unique payload number 9");
+        assert_eq!(drained[2].payload.as_ref(), b"unique payload number 10");
+        assert_eq!(mgr.completed_messages_len(), 0);
+    }
+
+    #[test]
+    fn test_evict_oldest_sender_immediately_bounds_deframer_sessions() {
+        let mut mgr = RxSessionManager::new(4, 1024 * 1024, Duration::from_secs(60));
+        let mut first_sender_pdus = Vec::new();
+
+        for i in 1..=50u32 {
+            let mut pdu_gen = PDUGenerator::new(
+                Some(format!("STA{i:02}")),
+                None,
+                Some(vec![
+                    ContentEncoding::Chunk(16),
+                    ContentEncoding::H,
+                    ContentEncoding::Crc32,
+                ]),
+                None,
+                i,
+            );
+            let payload = format!("Incomplete multi-chunk payload number {i:02} for eviction test");
+            let pdus = pdu_gen.generate(payload.as_bytes(), None).unwrap();
+            assert!(pdus.len() >= 2);
+            if i == 1 {
+                first_sender_pdus = pdus.clone();
+            }
+
+            // Inject only chunk 0 so each sender leaves an incomplete session in flight
+            mgr.process_pdu(&pdus[0]).unwrap();
+            assert!(
+                mgr.sender_count() <= 4,
+                "sender_count exceeded max_concurrent_senders: {}",
+                mgr.sender_count()
+            );
+            assert!(
+                mgr.active_deframer_sessions_count() <= 4,
+                "Deframer retained {} active sessions (expected <= 4) at sender {i}",
+                mgr.active_deframer_sessions_count()
+            );
+            assert_accounting_invariants(&mgr);
+        }
+
+        // Remaining chunks of evicted STA01 must not complete because STA01's Deframer was freed
+        for pdu in &first_sender_pdus[1..] {
+            mgr.process_pdu(pdu).unwrap();
+        }
+        assert!(mgr.drain_completed_messages().is_empty());
+        assert!(mgr.active_deframer_sessions_count() <= 4);
+    }
+
+    #[test]
+    fn test_rejected_session_and_per_sender_quota_free_deframer_immediately() {
+        let outer_encs = vec![
+            ContentEncoding::Chunk(16),
+            ContentEncoding::H,
+            ContentEncoding::Crc32,
+            ContentEncoding::Scrambler(0x21),
+        ];
+        let mut evil_gen = PDUGenerator::new(
+            Some("EVIL".to_string()),
+            None,
+            Some(outer_encs.clone()),
+            None,
+            1,
+        );
+        let evil_pdus = evil_gen
+            .generate(
+                b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                None,
+            )
+            .unwrap();
+        assert!(evil_pdus.len() >= 4);
+
+        let per_sender_cap = evil_pdus[0].len() + 4;
+        let mut mgr_unpeek = RxSessionManager::new(4, per_sender_cap * 2, Duration::from_secs(60));
+        mgr_unpeek
+            .deframer
+            .register_peer_encodings("EVIL", outer_encs);
+
+        // Chunk 0 fits inside per_sender_cap
+        mgr_unpeek.process_pdu(&evil_pdus[0]).unwrap();
+        assert_eq!(mgr_unpeek.active_deframer_sessions_count(), 1);
+
+        // Chunk 1 triggers per-sender cap rejection and inserts into `rejected_sessions`:
+        // Deframer memory for that session must be freed immediately (not retained until TTL).
+        let err = mgr_unpeek.process_pdu(&evil_pdus[1]);
+        assert!(matches!(err, Err(Error::MemoryCapExceeded { .. })));
+        assert_eq!(
+            mgr_unpeek.active_deframer_sessions_count(),
+            0,
+            "rejected_sessions insertion must immediately free Deframer session memory"
+        );
+        assert_eq!(mgr_unpeek.buffered_bytes(), 0);
+        assert_accounting_invariants(&mgr_unpeek);
+
+        // Subsequent chunks for the rejected session must also leave zero sessions in Deframer.
+        let err2 = mgr_unpeek.process_pdu(&evil_pdus[2]);
+        assert!(matches!(err2, Err(Error::MemoryCapExceeded { .. })));
+        assert_eq!(mgr_unpeek.active_deframer_sessions_count(), 0);
+        assert_eq!(mgr_unpeek.buffered_bytes(), 0);
+
+        // Pre-Deframer per-sender quota check: an oversized first chunk from a new sender
+        // must be rejected BEFORE Deframer stores it and without evicting honest senders.
+        let mut mgr_quota = RxSessionManager::new(2, 160, Duration::from_secs(60)); // cap = 80
+        let mut good_a = PDUGenerator::new(
+            Some("GOODA".to_string()),
+            None,
+            Some(vec![ContentEncoding::Chunk(16), ContentEncoding::H]),
+            None,
+            10,
+        );
+        let mut good_b = PDUGenerator::new(
+            Some("GOODB".to_string()),
+            None,
+            Some(vec![ContentEncoding::Chunk(16), ContentEncoding::H]),
+            None,
+            20,
+        );
+        let pdus_a = good_a
+            .generate(b"Honest payload A chunked nicely!", None)
+            .unwrap();
+        let pdus_b = good_b
+            .generate(b"Honest payload B chunked nicely!", None)
+            .unwrap();
+        mgr_quota.process_pdu(&pdus_a[0]).unwrap();
+        mgr_quota.process_pdu(&pdus_b[0]).unwrap();
+        assert_eq!(mgr_quota.sender_count(), 2);
+        assert_eq!(mgr_quota.active_deframer_sessions_count(), 2);
+
+        let mut big_gen = PDUGenerator::new(
+            Some("BIG".to_string()),
+            None,
+            Some(vec![ContentEncoding::Chunk(80), ContentEncoding::H]),
+            None,
+            30,
+        );
+        let big_pdus = big_gen.generate(&[0x55u8; 160], None).unwrap();
+        assert!(big_pdus[0].len() > mgr_quota.per_sender_byte_cap());
+        assert!(big_pdus[0].len() <= mgr_quota.max_in_flight_bytes());
+        let err_big = mgr_quota.process_pdu(&big_pdus[0]);
+        assert!(matches!(err_big, Err(Error::MemoryCapExceeded { .. })));
+        // Neither GOODA nor GOODB was evicted, and BIG was never stored in Deframer
+        assert_eq!(
+            mgr_quota.lru_list(),
+            vec![Some("GOODA".to_string()), Some("GOODB".to_string())]
+        );
+        assert_eq!(mgr_quota.active_deframer_sessions_count(), 2);
+    }
+
+    #[test]
+    fn test_post_h_decompression_rejected_and_announced_encodings_default_cap_16() {
+        let mut mgr = RxSessionManager::new(8, 1024 * 1024, Duration::from_secs(60));
+
+        // 1. Announcing any decompression codec in post-H must be rejected and never cached.
+        for (idx, comp) in [
+            ContentEncoding::Gzip,
+            ContentEncoding::Deflate,
+            ContentEncoding::Brotli,
+            ContentEncoding::Lzma,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let inner_header = Header {
+                message_id: Some(100 + idx as u32),
+                content_encoding: Some(hqfbp_rs::EncodingList(vec![ContentEncoding::H, comp])),
+                ..Default::default()
+            };
+            let inner_cbor = hqfbp_rs::pack(&inner_header, &[]).unwrap();
+            let ann_header = Header {
+                src_callsign: Some("ATTACKER".to_string()),
+                message_id: Some(200 + idx as u32),
+                content_type: Some("application/vnd.hqfbp+cbor".to_string()),
+                ..Default::default()
+            };
+            let ann_pdu = hqfbp_rs::pack(&ann_header, &inner_cbor).unwrap();
+            assert!(
+                mgr.process_pdu(&ann_pdu).is_err(),
+                "post-H decompression announcement must be rejected"
+            );
+            assert_eq!(
+                mgr.announced_encodings_len(),
+                0,
+                "post-H decompression announcement must not be cached"
+            );
+        }
+
+        // 2. Sending 32 distinct valid post-H announcements must be capped at default 16.
+        for i in 1..=32u64 {
+            let inner_header = Header {
+                message_id: Some(1000 + i as u32),
+                content_encoding: Some(hqfbp_rs::EncodingList(vec![
+                    ContentEncoding::H,
+                    ContentEncoding::Crc32,
+                    ContentEncoding::Scrambler(0x20 + i),
+                ])),
+                ..Default::default()
+            };
+            let inner_cbor = hqfbp_rs::pack(&inner_header, &[]).unwrap();
+            let ann_header = Header {
+                src_callsign: Some("F4JXQ".to_string()),
+                message_id: Some(2000 + i as u32),
+                content_type: Some("application/vnd.hqfbp+cbor".to_string()),
+                ..Default::default()
+            };
+            let ann_pdu = hqfbp_rs::pack(&ann_header, &inner_cbor).unwrap();
+            mgr.process_pdu(&ann_pdu).unwrap();
+            assert!(
+                mgr.announced_encodings_len() <= 16,
+                "announced_encodings exceeded default cap 16 (got {}) at announcement {i}",
+                mgr.announced_encodings_len()
+            );
+        }
+        assert_eq!(mgr.announced_encodings_len(), 16);
+
+        // 3. Decompression bomb exceeding per_sender_byte_cap must be rejected immediately.
+        let mut mgr_bomb = RxSessionManager::new(4, 512, Duration::from_secs(60)); // per-sender cap = 256
+        let big_zeros = vec![0u8; 4096];
+        let compressed = hqfbp_rs::codec::gzip_compress(&big_zeros).unwrap();
+        assert!(compressed.len() < 128);
+        let bomb_header = Header {
+            src_callsign: Some("BOMB".to_string()),
+            message_id: Some(1),
+            content_encoding: Some(hqfbp_rs::EncodingList(vec![
+                ContentEncoding::Gzip,
+                ContentEncoding::H,
+            ])),
+            ..Default::default()
+        };
+        let bomb_pdu = hqfbp_rs::pack(&bomb_header, &compressed).unwrap();
+        assert!(bomb_pdu.len() <= mgr_bomb.per_sender_byte_cap());
+        let err = mgr_bomb.process_pdu(&bomb_pdu);
+        assert!(
+            matches!(err, Err(Error::MemoryCapExceeded { .. })),
+            "decompressed payload exceeding per_sender_byte_cap must be rejected, got {err:?}"
+        );
+        assert!(mgr_bomb.drain_completed_messages().is_empty());
+
+        // 4. Direct decode_single_pdu_layers check: post-H decompression forbidden, pre-H bounded.
+        let compressed_bytes = Bytes::from(compressed);
+        assert_eq!(
+            decode_single_pdu_layers(&compressed_bytes, &[ContentEncoding::Gzip], false, 8192),
+            Err(DecodeLayerError::PostHDecompressionForbidden)
+        );
+        assert_eq!(
+            decode_single_pdu_layers(&compressed_bytes, &[ContentEncoding::Gzip], true, 256),
+            Err(DecodeLayerError::DecompressedCapExceeded {
+                size: 4096,
+                max: 256
+            })
+        );
+        assert_eq!(
+            decode_single_pdu_layers(&compressed_bytes, &[ContentEncoding::Gzip], true, 4096)
+                .map(|b| b.len()),
+            Ok(4096)
+        );
+
+        // 5. Configurable max_announced_encodings cap via builder.
+        let mut mgr_custom = RxSessionManager::new(8, 1024 * 1024, Duration::from_secs(60))
+            .with_max_announced_encodings(4);
+        assert_eq!(mgr_custom.max_announced_encodings(), 4);
+        for i in 1..=10u64 {
+            let inner_header = Header {
+                message_id: Some(3000 + i as u32),
+                content_encoding: Some(hqfbp_rs::EncodingList(vec![
+                    ContentEncoding::H,
+                    ContentEncoding::Scrambler(0x40 + i),
+                ])),
+                ..Default::default()
+            };
+            let inner_cbor = hqfbp_rs::pack(&inner_header, &[]).unwrap();
+            let ann_header = Header {
+                src_callsign: Some("F4JXQ".to_string()),
+                message_id: Some(4000 + i as u32),
+                content_type: Some("application/vnd.hqfbp+cbor".to_string()),
+                ..Default::default()
+            };
+            let ann_pdu = hqfbp_rs::pack(&ann_header, &inner_cbor).unwrap();
+            mgr_custom.process_pdu(&ann_pdu).unwrap();
+            assert!(mgr_custom.announced_encodings_len() <= 4);
+        }
+        assert_eq!(mgr_custom.announced_encodings_len(), 4);
     }
 }

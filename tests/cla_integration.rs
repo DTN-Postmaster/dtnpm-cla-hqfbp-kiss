@@ -139,6 +139,7 @@ async fn test_hqfbp_cla_udp_loopback_and_dynamic_encoding() {
         session_ttl: Duration::from_secs(60),
         sweep_interval: Duration::from_secs(1),
         grace_period: None,
+        ..Config::default()
     };
     let cla_a = HqfbpCla::new(cfg_a);
     cla_a.on_register(sink_a, &[], None).await;
@@ -165,6 +166,7 @@ async fn test_hqfbp_cla_udp_loopback_and_dynamic_encoding() {
         session_ttl: Duration::from_secs(60),
         sweep_interval: Duration::from_secs(1),
         grace_period: None,
+        ..Config::default()
     };
     let cla_b = HqfbpCla::new(cfg_b);
     cla_b.on_register(sink_b, &[], None).await;
@@ -282,6 +284,7 @@ async fn test_hqfbp_cla_kiss_tcp_leaky_bucket_pacing() {
         session_ttl: Duration::from_secs(60),
         sweep_interval: Duration::from_secs(1),
         grace_period: None,
+        ..Config::default()
     };
 
     let cla = HqfbpCla::new(cfg);
@@ -382,6 +385,7 @@ async fn test_kiss_tcp_retries_initial_connect_until_server_starts() {
         session_ttl: Duration::from_secs(60),
         sweep_interval: Duration::from_secs(1),
         grace_period: None,
+        ..Config::default()
     };
 
     let cla = HqfbpCla::new(cfg);
